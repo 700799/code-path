@@ -63,24 +63,30 @@ or a pull request.
 `-f text` isn't a stripped-down version of the HTML report — it's a full
 display built for a terminal, and it degrades safely wherever it ends up.
 
-**The same call flow, as a dense ASCII rail.** A CALL FLOW section fans out
-from every entrypoint — the text equivalent of the `+n` badges in the HTML
-canvas — one line per function, with underscore leaders pulling the eye to
-`file:line` and every column landing in the same place so it scans vertically:
+**The call flow, as a dense ASCII rail.** A CALL FLOW section fans out from
+every entrypoint — the text equivalent of the `+n` badges in the HTML canvas —
+one line per function, with underscore leaders pulling the eye to `file:line`
+and every column landing in the same place so it scans vertically. A box header
+groups each entrypoint into a card:
 
 ```
   CALL FLOW                              ◆ entry  ▸ route  ! risk  DB HTTP LLM
 
-  ◆ health _______________________ api.py:21              ▸ GET /health
-
-  ◆ create_order _________________ api.py:26              ▸ POST /orders
-    ├─→ _notify_warehouse ________ api.py:43     HTTP     ! tls-disabled
-    ├─→ OrderStore.insert ________ store.py:11   DB
-    └─→ normalize_email __________ util.py:4
-
-  ◆ summarize_order ______________ api.py:34     LLM      ▸ GET /orders/{id}
-    └─→ OrderStore.fetch _________ store.py:16   DB
+  ┌─ ◆ create_order ───────────────────── api.py:26        ▸ POST /orders
+  │  ├─→ normalize_email _______ util.py:4
+  │  ├─→ OrderStore.insert _____ store.py:11   DB
+  │  └─→ _notify_warehouse _____ api.py:43     HTTP     ! tls-disabled
+  ╵
+  ┌─ ◆ summarize_order ────────────────── api.py:34        ▸ GET /orders/{id}
+  │  └─→ OrderStore.fetch ______ store.py:16   DB
+  │      └─→ OrderStore._row_to_dict _ store.py:20
+  ╵
 ```
+
+Four layouts via `--style`: **`hybrid`** (above, the default — box headers over
+a dense rail), **`dense`** (rail only, no cards), **`box`** (a fully closed
+Unicode wireframe panel per entrypoint) and **`classic`** (a plain indented
+tree). All four degrade to pure ASCII.
 
 Behaviour codes (`HTTP`, `LLM`, `DB`, `PROC`, …) say what each function reaches
 out to, `▸` marks what the outside world can call, and `!` flags a risk on the
@@ -115,8 +121,45 @@ guesses wrong:
 codepath scan -f text                                  # dashboard + call flow on screen
 codepath scan -f text -o report.txt                     # same thing, guaranteed portable
 codepath scan -f text -o notes.txt --charset unicode     # keep the pretty look in a file
+codepath scan -f text --style box                        # full wireframe panels
 codepath trace create_order --depth 5 -o trace.txt       # one function's flow, to a file
 ```
+
+## Sequence tables
+
+The call graph answers *what can this reach*. `codepath seq` answers a
+different question — *what does it do, and in what order* — as a plain-text
+sequence diagram:
+
+```
+  SEQUENCE  create_order   ▸ POST /orders
+            api.py:26
+
+            touches  sample_app.util · sample_app.store · sqlite · requests
+
+     #  FROM                   TO                                      AT
+    ──  ───────────────────    ──────────────────────────────────────  ───────────
+     1  create_order         → normalize_email                         api.py:27
+     2  create_order         → OrderStore.insert                       api.py:28
+     3    OrderStore.insert  ⇒ DB sqlite3.connect.execute              store.py:13
+     4  create_order         → _notify_warehouse                       api.py:29
+     5    _notify_warehouse  ⇒ HTTP requests.post  https://warehouse…  api.py:44
+```
+
+Project calls (`→`) and external effects (`⇒`) are merged into one stream
+ordered by source line, and indentation shows what happened inside a callee.
+The `touches` line is the high-level view: which modules and services take
+part, in the order they first appear.
+
+```bash
+codepath seq                          # every entrypoint
+codepath seq create_order             # one function
+codepath seq handler --depth 6 --steps 80
+codepath seq -f json                  # the same steps as data
+```
+
+Order comes from the source, so a branch not taken still appears and a loop
+appears once — the output says so rather than implying otherwise.
 
 ## Commands
 
@@ -127,6 +170,7 @@ codepath trace create_order --depth 5 -o trace.txt       # one function's flow, 
 | `codepath dead` | the uncalled functions, with confidence and reason |
 | `codepath api` | every outbound call and every inbound route |
 | `codepath trace SYMBOL` | the call tree under one function |
+| `codepath seq [SYMBOL]` | what happens in order, as a sequence table |
 | `codepath legend` | what every symbol, code, and colour means |
 | `codepath mcp` | run as an MCP server over stdio |
 | `codepath init-skill` | install the Claude Code skill into this repo |

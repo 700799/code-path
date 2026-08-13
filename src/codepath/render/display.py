@@ -51,6 +51,12 @@ GLYPHS = {
         "box_tr": "┐",
         "box_bl": "└",
         "box_br": "┘",
+        "card_end": "╵",
+        "card_body": "│",
+        "box_ml": "├",
+        "box_mr": "┤",
+        "arrow_call": "→",
+        "arrow_eff": "⇒",
     },
     "ascii": {
         "bar_full": "#",
@@ -82,8 +88,16 @@ GLYPHS = {
         "box_tr": "+",
         "box_bl": "+",
         "box_br": "+",
+        "card_end": "'",
+        "card_body": "|",
+        "box_ml": "+",
+        "box_mr": "+",
+        "arrow_call": "->",
+        "arrow_eff": "=>",
     },
 }
+
+STYLES = ("hybrid", "dense", "box", "classic")
 
 # Effect kind (from signatures.py) -> the short code shown on the rail.
 # Kept to five characters so the behaviour column stays narrow.

@@ -440,6 +440,205 @@ def test_classic_style_is_still_available(payload):
     assert "◆" not in out
 
 
+# -------------------------------------------------- hybrid and box wireframes
+
+
+@pytest.mark.parametrize("style", ["hybrid", "box"])
+def test_card_styles_group_each_entrypoint(payload, style):
+    flow = _flow_section(
+        text_render.render(payload, color=False, charset="unicode", style=style)
+    )
+    # one card opener per entrypoint shown
+    assert flow.count("┌") == 3
+    assert "◆ create_order" in flow
+    assert "├─→" in flow or "└─→" in flow, "the rail body survives inside the card"
+
+
+def test_box_style_is_a_closed_frame(payload):
+    flow = _flow_section(
+        text_render.render(payload, color=False, charset="unicode", width=100, style="box")
+    )
+    framed = [line for line in flow.splitlines() if line.startswith("  │") or line.startswith("  ┌")]
+    assert framed, "expected framed rows"
+    assert len({len(line) for line in framed}) == 1, "every framed row must be the same width"
+    assert flow.count("┌") == flow.count("┘"), "every frame opened must be closed"
+
+
+def test_box_style_frame_holds_with_colour_on(payload):
+    """Padding to the right border must be measured on visible width."""
+    flow = _flow_section(
+        text_render.render(payload, color=True, charset="unicode", width=100, style="box")
+    )
+    widths = {
+        len(ANSI.sub("", line))
+        for line in flow.splitlines()
+        if ANSI.sub("", line).startswith(("  │", "  ┌", "  └", "  ├"))
+    }
+    assert len(widths) == 1, f"coloured frame rows drifted: {sorted(widths)}"
+
+
+@pytest.mark.parametrize("style", ["hybrid", "box"])
+def test_card_styles_are_pure_ascii_in_ascii_charset(payload, style):
+    out = text_render.render(payload, color=False, charset="ascii", style=style)
+    assert all(ord(ch) < 128 for ch in out)
+
+
+def test_cli_accepts_every_style(capsys):
+    for style in ("hybrid", "dense", "box", "classic"):
+        assert main(["scan", str(FIXTURE), "-f", "text", "--style", style]) == 0
+        assert capsys.readouterr().out.strip()
+
+
+# ------------------------------------------------------------------ sequence
+
+
+def test_sequence_follows_source_order(payload):
+    """summarize_order fetches (api.py:35) and only then calls the model
+    (api.py:36) — a sequence must report that order, not graph order."""
+    from codepath.report import call_sequence
+
+    idx = find_node(payload, "summarize_order")
+    steps = call_sequence(payload, idx)
+    lines = [s["line"] for s in steps if s["depth"] == 0]
+    assert lines == sorted(lines), "top-level steps must be in source order"
+    kinds = [s["kind"] for s in steps]
+    assert "effect" in kinds and "call" in kinds, "both calls and effects are steps"
+    last = steps[-1]
+    assert last["kind"] == "effect" and last["target"]["k"] == "llm"
+    assert last["line"] == 36
+
+
+def test_sequence_descends_into_callees(payload):
+    from codepath.report import call_sequence
+
+    idx = find_node(payload, "create_order")
+    steps = call_sequence(payload, idx)
+    depths = {s["depth"] for s in steps}
+    assert depths == {0, 1}, "nested work should appear one level in"
+    # the DB write inside OrderStore.insert belongs to that callee, not the root
+    db = [s for s in steps if s["kind"] == "effect" and s["target"]["k"] == "db"]
+    assert db and db[0]["depth"] == 1
+
+
+def test_sequence_respects_step_and_depth_caps(payload):
+    from codepath.report import call_sequence
+
+    idx = find_node(payload, "create_order")
+    assert len(call_sequence(payload, idx, max_steps=2)) == 2
+    assert all(s["depth"] == 0 for s in call_sequence(payload, idx, max_depth=0))
+
+
+def test_sequence_survives_a_recursive_cycle(payload):
+    """ping and pong call each other; a sequence must terminate."""
+    from codepath.report import call_sequence
+
+    idx = find_node(payload, "ping")
+    steps = call_sequence(payload, idx, max_depth=6)
+    assert steps, "a cycle should still produce steps"
+    assert len(steps) < 60
+
+
+def test_sequence_render_is_a_table(payload):
+    idx = find_node(payload, "create_order")
+    out = text_render.render_sequence(payload, [idx], color=False, charset="ascii")
+    assert "SEQUENCE  create_order" in out
+    assert "FROM" in out and "TO" in out and "AT" in out
+    assert "touches" in out, "the high-level participant list should be present"
+    assert "normalize_email" in out and "requests.post" in out
+    assert all(ord(ch) < 128 for ch in out)
+
+
+def test_sequence_render_keeps_the_call_name_when_a_url_is_long(payload):
+    """The effect code and call identify the step; a URL is what gets cut."""
+    idx = find_node(payload, "create_order")
+    out = text_render.render_sequence(
+        payload, [idx], color=False, charset="ascii", width=80
+    )
+    assert "HTTP requests.post" in out
+
+
+def test_sequence_render_handles_a_leaf(payload):
+    idx = find_node(payload, "health")
+    out = text_render.render_sequence(payload, [idx], color=False, charset="ascii")
+    assert "calls nothing" in out
+
+
+def test_cli_seq_all_entrypoints(capsys):
+    assert main(["seq", str(FIXTURE)]) == 0
+    out = capsys.readouterr().out
+    assert out.count("SEQUENCE") >= 2
+
+
+def test_cli_seq_one_symbol(capsys):
+    assert main(["seq", "create_order", str(FIXTURE)]) == 0
+    out = capsys.readouterr().out
+    assert out.count("SEQUENCE") == 1
+    assert "create_order" in out
+
+
+def test_cli_seq_json(capsys):
+    assert main(["seq", "create_order", str(FIXTURE), "-f", "json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data[0]["root"] == "sample_app.api.create_order"
+    steps = data[0]["steps"]
+    assert [s["line"] for s in steps if s["depth"] == 0] == [27, 28, 29]
+    assert any(s["effect"] == "http" for s in steps)
+
+
+def test_cli_seq_unknown_symbol_exits_2(capsys):
+    assert main(["seq", "definitely_not_here", str(FIXTURE)]) == 2
+
+
+def test_ascii_charset_survives_non_ascii_source(tmp_path):
+    """The ascii promise covers the whole output, not just our own glyphs.
+
+    Analysed code carries text we did not choose — docstrings, URLs, labels —
+    and any of it may be non-ASCII.
+    """
+    from codepath import scan_project
+
+    (tmp_path / "app.py").write_text(
+        'import requests\n\n\n'
+        'def fetch_données():\n'
+        '    """Récupère les données — naïvely, with a café ☕ and «quotes»."""\n'
+        '    return requests.get("https://exämple.test/données")\n\n\n'
+        'def main():\n'
+        '    return fetch_données()\n\n\n'
+        'if __name__ == "__main__":\n'
+        '    main()\n',
+        encoding="utf-8",
+    )
+    report = scan_project([str(tmp_path)])
+    for renderer in (
+        lambda: text_render.render(report, color=False, charset="ascii"),
+        lambda: text_render.render_sequence(
+            report, [find_node(report, "main")], color=False, charset="ascii"
+        ),
+    ):
+        out = renderer()
+        offenders = {ch for ch in out if ord(ch) >= 128}
+        assert not offenders, f"non-ASCII leaked through: {offenders}"
+
+
+def test_unicode_charset_keeps_non_ascii_source_intact(tmp_path):
+    from codepath import scan_project
+
+    (tmp_path / "app.py").write_text(
+        'def café():\n    return 1\n\n\ndef main():\n    return café()\n\n\n'
+        'if __name__ == "__main__":\n    main()\n',
+        encoding="utf-8",
+    )
+    report = scan_project([str(tmp_path)])
+    out = text_render.render(report, color=False, charset="unicode")
+    assert "café" in out, "unicode mode must not mangle real identifiers"
+
+
+def test_cli_seq_file_is_pure_ascii(tmp_path):
+    target = tmp_path / "seq.txt"
+    assert main(["seq", str(FIXTURE), "-o", str(target)]) == 0
+    assert all(ord(ch) < 128 for ch in target.read_text())
+
+
 # -------------------------------------------------------------------- legend
 
 

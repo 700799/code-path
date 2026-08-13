@@ -12,11 +12,12 @@ see.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import textwrap
 from typing import Dict, List, Optional
 
-from ..report import call_forest, call_tree, node_label, node_ref
+from ..report import call_forest, call_sequence, call_tree, node_label, node_ref
 from .display import EFFECT_CODES, EFFECT_HELP, GLYPHS, layout_width
 
 RESET = "\033[0m"
@@ -205,6 +206,155 @@ def _format_rail_rows(
     return out
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+# Analysed code carries text we did not choose — docstrings, identifiers, URLs,
+# labels — and any of it may be non-ASCII. The ascii charset is a promise about
+# the whole output, not just our own glyphs, so data gets folded down too.
+_ASCII_FOLD = {
+    "…": "...", "—": "-", "–": "-", "·": "-", "•": "*",
+    "“": '"', "”": '"', "‘": "'", "’": "'",
+    "→": "->", "⇒": "=>", "←": "<-", "↺": "(*)",
+    "✗": "x", "✓": "v", "◆": "*", "◇": "o", "▸": ">", "√": "v",
+    " ": " ",
+}
+
+
+def _ascii_safe(text: str) -> str:
+    for uni, plain in _ASCII_FOLD.items():
+        text = text.replace(uni, plain)
+    return text.encode("ascii", "replace").decode("ascii")
+
+
+def _finish(text: str, charset: Optional[str]) -> str:
+    return _ascii_safe(text) if (charset or "unicode") == "ascii" else text
+
+
+def _visible_len(text: str) -> int:
+    """Length as the terminal will draw it — escape sequences take no columns."""
+    return len(ANSI_RE.sub("", text))
+
+
+def _format_boxed(
+    forest,
+    glyphs: Dict[str, str],
+    c: Painter,
+    risks_by_node: Dict[int, List[Dict[str, object]]],
+    width: int,
+    loc_w: int,
+) -> List[str]:
+    """A closed wireframe panel per entrypoint.
+
+    Every line is padded to the same inner width, measured on visible
+    characters so colour does not push the right border out of true.
+    """
+    inner = max(40, min(width - 6, 96))
+    out: List[str] = []
+
+    def edge(left: str, right: str) -> str:
+        return "  " + c(left + glyphs["box_h"] * (inner + 2) + right, DIM)
+
+    def row(content: str) -> str:
+        pad = " " * max(0, inner - _visible_len(content))
+        bar = c(glyphs["box_v"], DIM)
+        return f"  {bar} {content}{pad} {bar}"
+
+    for tree_num, (_root, rows) in enumerate(forest):
+        if not rows:
+            continue
+        if tree_num:
+            out.append("")
+        node = rows[0]["node"]
+        title = f"{glyphs['entry']} {node.get('qual') or node.get('name')}"
+        loc = node_ref(node)
+        tail = ""
+        routes = node.get("routes") or []
+        if routes:
+            r = routes[0]  # type: ignore[index]
+            tail = f"{glyphs['route']} {r['m']} {r['p']}"
+        elif node.get("entry"):
+            tail = str(node["entry"])
+
+        head_plain = f"{title}  {loc}  {tail}".rstrip()
+        head_plain = _truncate_left(head_plain, inner, glyphs["ellipsis"])
+        gap = max(1, inner - len(title) - len(loc) - len(tail) - 2)
+        head = c(title, BLUE) + " " * gap + c(loc, DIM) + "  " + c(tail, MAGENTA)
+
+        out.append(edge(glyphs["box_tl"], glyphs["box_tr"]))
+        out.append(row(head if _visible_len(head) <= inner else head_plain))
+        body = _format_rail_rows(
+            rows[1:], glyphs, c, risks_by_node, inner, loc_w=loc_w
+        )
+        if body:
+            out.append(edge(glyphs["box_ml"], glyphs["box_mr"]))
+            out.extend(row(line) for line in body)
+        out.append(edge(glyphs["box_bl"], glyphs["box_br"]))
+    return out
+
+
+def _card_header(
+    node: Dict[str, object],
+    glyphs: Dict[str, str],
+    c: Painter,
+    width: int,
+    framed: bool,
+) -> str:
+    """The rule that opens one entrypoint's card.
+
+    ``framed`` draws a closed box corner; otherwise the card is open on the
+    right, which keeps a long route path from having to fit inside a frame.
+    """
+    title = f"{glyphs['entry']} {node.get('qual') or node.get('name')}"
+    loc = node_ref(node)
+    route = ""
+    routes = node.get("routes") or []
+    if routes:
+        r = routes[0]  # type: ignore[index]
+        route = f"  {glyphs['route']} {r['m']} {r['p']}"
+    elif node.get("entry"):
+        route = f"  {node['entry']}"
+
+    lead = f"{glyphs['box_tl']}{glyphs['box_h']} "
+    plain = f"  {lead}{title} "
+    rule_len = max(3, width - len(plain) - len(loc) - len(route) - 3)
+    rule = glyphs["box_h"] * rule_len
+    painted = (
+        "  " + c(lead, DIM) + c(title, BLUE) + " " + c(rule, DIM)
+        + " " + c(loc, DIM) + c(route, MAGENTA)
+    )
+    if framed:
+        painted += " " + c(glyphs["box_tr"], DIM)
+    return painted
+
+
+def _format_cards(
+    forest,
+    glyphs: Dict[str, str],
+    c: Painter,
+    risks_by_node: Dict[int, List[Dict[str, object]]],
+    width: int,
+    loc_w: int,
+    framed: bool = False,
+) -> List[str]:
+    """Hybrid layout: a box header groups each entrypoint, the dense rail
+    carries the detail underneath. Box drawing for structure, leaders and
+    columns for density."""
+    out: List[str] = []
+    for tree_num, (_root, rows) in enumerate(forest):
+        if not rows:
+            continue
+        if tree_num:
+            out.append("")
+        out.append(_card_header(rows[0]["node"], glyphs, c, width, framed))
+        body = _format_rail_rows(
+            rows[1:], glyphs, c, risks_by_node, width - 3, loc_w=loc_w
+        )
+        gutter = c(glyphs["card_body"], DIM)
+        out.extend(f"  {gutter}{line}" for line in body)
+        out.append("  " + c(glyphs["card_end"], DIM))
+    return out
+
+
 def _format_tree_rows(
     rows: List[Dict[str, object]],
     glyphs: Dict[str, str],
@@ -279,6 +429,138 @@ def _legend_line(
     return "  ".join(p for p, _ in items), "  ".join(painted for _, painted in items)
 
 
+def render_sequence(
+    payload: Dict[str, object],
+    roots: List[int],
+    max_depth: int = 4,
+    max_steps: int = 40,
+    color: Optional[bool] = None,
+    charset: Optional[str] = None,
+    width: Optional[int] = None,
+) -> str:
+    """Sequence diagrams as plain-text tables.
+
+    The call graph answers "what can this reach"; a sequence answers "what
+    does it do, in what order" — which is the question you actually have when
+    someone hands you an endpoint and asks what happens when it is hit.
+
+    Order comes from source lines, so a branch not taken still appears and a
+    loop appears once. That is stated in the footer rather than implied.
+    """
+    c = Painter(_color_enabled() if color is None else color)
+    g = GLYPHS[charset or "unicode"]
+    width = layout_width() if width is None else width
+    nodes: List[Dict[str, object]] = payload["nodes"]  # type: ignore[assignment]
+    out: List[str] = []
+
+    at_w = 16
+
+    for root_num, root in enumerate(roots):
+        steps = call_sequence(payload, root, max_depth=max_depth, max_steps=max_steps)
+        node = nodes[root]
+        if root_num:
+            out.append("")
+        title = str(node.get("qual") or node.get("name"))
+        tail = ""
+        routes = node.get("routes") or []
+        if routes:
+            r = routes[0]  # type: ignore[index]
+            tail = f"   {g['route']} {r['m']} {r['p']}"
+        out.append(c(f"  SEQUENCE  {title}", BOLD) + c(tail, MAGENTA))
+        out.append(c(f"            {node_ref(node)}", DIM))
+
+        if not steps:
+            out.append(c("            (calls nothing and touches nothing external)", DIM))
+            continue
+
+        # the high-level view: who takes part, in first-appearance order.
+        # the root's own module is not a "participant" — it is the subject.
+        participants: List[str] = []
+        home = str(node.get("module"))
+        for step in steps:
+            if step["kind"] == "call":
+                name = str(nodes[int(step["target"])]["module"])  # type: ignore[index]
+                if name == home:
+                    continue
+            else:
+                name = str(step["target"]["p"])  # type: ignore[index]
+            if name not in participants:
+                participants.append(name)
+        if participants:
+            out.append("")
+            joined = f" {g['dot']} ".join(participants[:8])
+            out.append(c("            touches  ", DIM) + joined)
+
+        # size the columns to this sequence rather than a guess
+        from_w = max(
+            len("  " * int(s["depth"]) + str(nodes[int(s["from"])].get("qual") or ""))
+            for s in steps
+        )
+        from_w = max(14, min(34, from_w))
+        to_w = max(24, width - from_w - at_w - 14)
+
+        out.append("")
+        header = f"     #  {'FROM'.ljust(from_w)}    {'TO'.ljust(to_w)}  AT"
+        out.append(c(header, DIM))
+        rule = (
+            "    " + g["rule"] * 2 + "  " + g["rule"] * from_w + "    "
+            + g["rule"] * to_w + "  " + g["rule"] * at_w
+        )
+        out.append(c(rule, DIM))
+
+        for number, step in enumerate(steps, 1):
+            src = nodes[int(step["from"])]
+            indent = "  " * int(step["depth"])
+            frm = _truncate_left(
+                str(src.get("qual") or src.get("name")), from_w - len(indent), g["ellipsis"]
+            )
+            frm_cell = (indent + frm).ljust(from_w)
+
+            if step["kind"] == "call":
+                dst = nodes[int(step["target"])]
+                arrow = c(g["arrow_call"], DIM)
+                to_plain = str(dst.get("qual") or dst.get("name"))
+                to_cell = _truncate_left(to_plain, to_w, g["ellipsis"]).ljust(to_w)
+                to_painted = to_cell
+            else:
+                effect: Dict[str, object] = step["target"]  # type: ignore[assignment]
+                arrow = c(g["arrow_eff"], DIM)
+                code = EFFECT_CODES.get(str(effect["k"]), str(effect["k"]).upper()[:5])
+                # the code and the call are what identify this step; a literal
+                # URL is a bonus that only earns space if there is room left
+                to_plain = f"{code} {effect['l']}"
+                if len(to_plain) > to_w:
+                    to_plain = _truncate_left(to_plain, to_w, g["ellipsis"])
+                elif effect.get("t"):
+                    room = to_w - len(to_plain) - 2
+                    if room >= 12:
+                        url = str(effect["t"])
+                        if len(url) > room:
+                            url = url[: room - len(g["ellipsis"])] + g["ellipsis"]
+                        to_plain = f"{to_plain}  {url}"
+                to_cell = to_plain
+                painted_code = _paint_code(c, code)
+                to_painted = (
+                    to_cell.replace(code, painted_code, 1) if to_cell.startswith(code)
+                    else to_cell
+                ) + " " * max(0, to_w - len(to_cell))
+
+            loc = f"{src['file']}:{step['line']}"
+            out.append(
+                f"    {number:>2}  {frm_cell}  {arrow} {to_painted}  {c(loc, DIM)}".rstrip()
+            )
+
+        out.append("")
+        out.append(
+            c(
+                "            order follows the source, so an untaken branch still "
+                "appears and a loop appears once",
+                DIM,
+            )
+        )
+    return _finish("\n".join(out) + "\n", charset)
+
+
 def render_legend(
     color: Optional[bool] = None,
     charset: Optional[str] = None,
@@ -337,7 +619,7 @@ def render_legend(
     out.append("")
     out.append(c("  Colour is a second channel only - every symbol and code reads", DIM))
     out.append(c("  the same with --color never or --charset ascii.", DIM))
-    return "\n".join(out) + "\n"
+    return _finish("\n".join(out) + "\n", charset)
 
 
 def render(
@@ -451,18 +733,27 @@ def render(
         flow_loc_w = max(
             LOC_W, measure_loc_width([r for _root, rows in forest for r in rows])
         )
-        for tree_num, (_root, rows) in enumerate(forest):
-            if not rows:
-                continue
-            if tree_num > 0:
-                out.append("")
-            if style == "dense":
-                lines = _format_rail_rows(
-                    rows, glyphs, c, risks_by_node, width - 4, loc_w=flow_loc_w
-                )
-            else:
-                lines = _format_tree_rows(rows, glyphs, c)
-            out.extend(f"  {line}" for line in lines)
+        if style == "box":
+            out.extend(
+                _format_boxed(forest, glyphs, c, risks_by_node, width, loc_w=flow_loc_w)
+            )
+        elif style == "hybrid":
+            out.extend(
+                _format_cards(forest, glyphs, c, risks_by_node, width, loc_w=flow_loc_w)
+            )
+        else:
+            for tree_num, (_root, rows) in enumerate(forest):
+                if not rows:
+                    continue
+                if tree_num > 0:
+                    out.append("")
+                if style == "dense":
+                    lines = _format_rail_rows(
+                        rows, glyphs, c, risks_by_node, width - 4, loc_w=flow_loc_w
+                    )
+                else:
+                    lines = _format_tree_rows(rows, glyphs, c)
+                out.extend(f"  {line}" for line in lines)
         out.append("")
         if len(real_entries) > len(forest):
             out.append(c(f"    {e} {len(real_entries) - len(forest)} more entrypoint(s) not shown", DIM))
@@ -572,7 +863,7 @@ def render(
     if findings.get("errors"):
         out.append(c(f"  {len(findings['errors'])} file(s) failed to parse", YELLOW))
 
-    return "\n".join(out).rstrip() + "\n"
+    return _finish("\n".join(out).rstrip() + "\n", charset)
 
 
 def render_tree(

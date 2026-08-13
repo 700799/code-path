@@ -16,9 +16,11 @@ from typing import Optional, Sequence
 
 from . import __version__
 from .analyze import PROFILES, ScanOptions, scan
+from .render.display import STYLES
 from .report import build_payload, find_node
 
-COMMANDS = ("scan", "brief", "dead", "api", "trace", "legend", "mcp", "init-skill", "version")
+COMMANDS = ("scan", "brief", "dead", "api", "trace", "seq", "legend", "mcp",
+            "init-skill", "version")
 
 EPILOG = """\
 examples:
@@ -28,6 +30,7 @@ examples:
   codepath brief --budget 3000          markdown digest sized for an agent
   codepath dead --fail-on-dead 0        fail CI when anything is uncalled
   codepath trace main --depth 5         print the call tree under main()
+  codepath seq                          what each entrypoint does, in order
   codepath legend                       what every symbol and colour means
   codepath scan -f mermaid -o flow.mmd  diagram for a PR description
 """
@@ -109,9 +112,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="how many hops the CALL FLOW section fans out (default: 3)")
     txt.add_argument("--no-flow", action="store_true",
                      help="omit the CALL FLOW section, just the metrics dashboard")
-    txt.add_argument("--style", choices=("dense", "classic"), default="dense",
-                     help="dense: condensed rail with symbols and behaviour codes "
-                     "(default). classic: plain indented tree")
+    txt.add_argument("--style", choices=STYLES, default="hybrid",
+                     help="hybrid: boxed entrypoint cards over a dense rail (default). "
+                     "dense: rail only. box: full wireframe panels. "
+                     "classic: plain indented tree")
     txt.add_argument("--no-legend", action="store_true",
                      help="omit the symbol key from the CALL FLOW header")
 
@@ -144,8 +148,24 @@ def build_parser() -> argparse.ArgumentParser:
                           help="ANSI color (default: auto)")
     sp_trace.add_argument("--charset", choices=("auto", "unicode", "ascii"), default="auto",
                           help="glyph set (default: auto — ASCII when writing to a file)")
-    sp_trace.add_argument("--style", choices=("dense", "classic"), default="dense",
-                          help="dense rail (default) or the plain indented tree")
+    sp_trace.add_argument("--style", choices=STYLES, default="dense",
+                          help="dense rail (default) or the plain indented tree; the card "
+                          "styles group by entrypoint, which a single trace has only one of")
+
+    sp_seq = sub.add_parser(
+        "seq", help="what happens in order, as a plain-text sequence table")
+    sp_seq.add_argument("symbol", nargs="?",
+                        help="function to sequence (default: every entrypoint)")
+    common(sp_seq, with_format=False)
+    sp_seq.add_argument("--depth", type=int, default=4, help="how deep to follow (default: 4)")
+    sp_seq.add_argument("--steps", type=int, default=40, metavar="N",
+                        help="maximum steps per sequence (default: 40)")
+    sp_seq.add_argument("--limit", type=int, default=8, metavar="N",
+                        help="maximum entrypoints to sequence (default: 8)")
+    sp_seq.add_argument("--format", "-f", default="text", choices=("text", "json"))
+    sp_seq.add_argument("--out", "-o", metavar="PATH")
+    sp_seq.add_argument("--color", choices=("auto", "always", "never"), default="auto")
+    sp_seq.add_argument("--charset", choices=("auto", "unicode", "ascii"), default="auto")
 
     sp_legend = sub.add_parser("legend", help="print the symbol and colour reference chart")
     sp_legend.add_argument("--color", choices=("auto", "always", "never"), default="auto")
@@ -421,6 +441,72 @@ def cmd_trace(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_seq(args: argparse.Namespace) -> int:
+    from .render.display import layout_width, resolve_display
+    from .render.text import render_sequence
+    from .report import call_sequence
+
+    # `seq` takes an optional symbol followed by optional paths, which argparse
+    # cannot tell apart. If the "symbol" is a path that exists, it was a path.
+    if args.symbol and Path(args.symbol).exists():
+        args.paths = [args.symbol] + [p for p in args.paths if p != "."]
+        args.symbol = None
+
+    payload = build_payload(scan(_options(args)))
+    nodes = payload["nodes"]
+
+    if args.symbol:
+        idx = find_node(payload, args.symbol)
+        if idx is None:
+            print(f"codepath: no function matching {args.symbol!r}", file=sys.stderr)
+            return 2
+        roots = [idx]
+    else:
+        roots = [
+            i for i in payload["entrypoints"]
+            if nodes[i].get("entry") != "import-time"
+        ][: args.limit]
+        if not roots:
+            print("codepath: no entrypoints found; name a function to sequence",
+                  file=sys.stderr)
+            return 2
+
+    if args.format == "json":
+        payloads = []
+        for root in roots:
+            steps = call_sequence(payload, root, max_depth=args.depth, max_steps=args.steps)
+            payloads.append({
+                "root": f"{nodes[root]['module']}.{nodes[root].get('qual')}",
+                "location": f"{nodes[root]['file']}:{nodes[root]['line']}",
+                "steps": [
+                    {
+                        "depth": s["depth"],
+                        "from": f"{nodes[int(s['from'])]['module']}."
+                                f"{nodes[int(s['from'])].get('qual')}",
+                        "kind": s["kind"],
+                        "to": (
+                            f"{nodes[int(s['target'])]['module']}."
+                            f"{nodes[int(s['target'])].get('qual')}"
+                            if s["kind"] == "call" else s["target"]["l"]
+                        ),
+                        "effect": None if s["kind"] == "call" else s["target"]["k"],
+                        "target": None if s["kind"] == "call" else s["target"].get("t"),
+                        "line": s["line"],
+                    }
+                    for s in steps
+                ],
+            })
+        text = json.dumps(payloads, indent=2, default=str)
+    else:
+        color, charset = resolve_display(args.color, args.charset, args.out)
+        text = render_sequence(
+            payload, roots, max_depth=args.depth, max_steps=args.steps,
+            color=color, charset=charset, width=layout_width(args.out),
+        )
+    _emit(text, args.out)
+    return _exit_code(args, payload)
+
+
 def cmd_legend(args: argparse.Namespace) -> int:
     from .render.display import layout_width, resolve_display
     from .render.text import render_legend
@@ -455,6 +541,7 @@ DISPATCH = {
     "dead": cmd_dead,
     "api": cmd_api,
     "trace": cmd_trace,
+    "seq": cmd_seq,
     "legend": cmd_legend,
     "mcp": cmd_mcp,
     "init-skill": cmd_init_skill,

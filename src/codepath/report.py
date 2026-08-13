@@ -7,7 +7,7 @@ dropped entirely, which roughly halves the JSON for a typical repository.
 from __future__ import annotations
 
 import datetime as _dt
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .analyze import Analysis
 from .graph import COMPLEX_THRESHOLD, LONG_FUNCTION_LOC
@@ -234,6 +234,29 @@ def node_label(node: Dict[str, object]) -> str:
     return f"{node['module']}.{qual}" if node.get("kind") != "module" else str(node["module"])
 
 
+CALL_EDGE_KINDS = ("call", "define")
+
+
+def adjacency(
+    payload: Dict[str, object], kinds: Sequence[str] = CALL_EDGE_KINDS
+) -> Dict[int, List[Tuple[int, int]]]:
+    """``{caller: [(call_site_line, callee), ...]}``, ordered by line.
+
+    Carrying the line lets every consumer present callees in the order the
+    source actually calls them rather than in node-index order, which is what
+    makes a real sequence possible.
+    """
+    out: Dict[int, List[Tuple[int, int]]] = {}
+    for row in payload["edges"]:  # type: ignore[index]
+        kind = str(row[4]) if len(row) > 4 else "call"
+        if kind not in kinds:
+            continue
+        out.setdefault(int(row[0]), []).append((int(row[2]), int(row[1])))
+    for edges in out.values():
+        edges.sort()
+    return out
+
+
 def call_tree(
     payload: Dict[str, object],
     root_index: int,
@@ -243,14 +266,15 @@ def call_tree(
 ) -> List[Dict[str, object]]:
     """Flatten the downstream call tree of one node into printable rows.
 
+    Children come out in source order — the order the caller actually calls
+    them — not sorted by node id.
+
     ``seen`` can be passed in and shared across multiple calls (see
     :func:`call_forest`) so a node already shown under an earlier root
     collapses to a single "repeat" row instead of re-expanding — the same
     dedup the HTML report's fan-out canvas relies on.
     """
-    adjacency: Dict[int, List[int]] = {}
-    for row in payload["edges"]:  # type: ignore[index]
-        adjacency.setdefault(int(row[0]), []).append(int(row[1]))
+    adj = adjacency(payload)
     rows: List[Dict[str, object]] = []
     seen = set() if seen is None else seen
 
@@ -262,12 +286,60 @@ def call_tree(
         if idx in seen or depth >= max_depth:
             return
         seen.add(idx)
-        children = sorted(set(adjacency.get(idx, [])))
+        children: List[int] = []
+        for _line, child in adj.get(idx, []):
+            if child not in children:
+                children.append(child)
         for n, child in enumerate(children):
             walk(child, depth + 1, prefix_last + [n == len(children) - 1])
 
     walk(root_index, 0, [])
     return rows
+
+
+def call_sequence(
+    payload: Dict[str, object],
+    root_index: int,
+    max_depth: int = 4,
+    max_steps: int = 60,
+) -> List[Dict[str, object]]:
+    """What this function does, in the order it does it.
+
+    Project calls and external effects are merged into one stream ordered by
+    source line, so the result reads as a sequence rather than a hierarchy:
+    "fetch the order, then ask the model about it" rather than "these are the
+    two things reachable from here".
+
+    The usual static-analysis caveat applies — this is source order, so a
+    branch not taken or a loop still appears exactly once.
+    """
+    nodes: List[Dict[str, object]] = payload["nodes"]  # type: ignore[assignment]
+    adj = adjacency(payload)
+    steps: List[Dict[str, object]] = []
+    active: Set[int] = set()
+
+    def walk(idx: int, depth: int) -> None:
+        if depth > max_depth or len(steps) >= max_steps or idx in active:
+            return
+        active.add(idx)
+        node = nodes[idx]
+        events: List[Tuple[int, int, str, object]] = []
+        for order, (line, callee) in enumerate(adj.get(idx, [])):
+            events.append((line, order, "call", callee))
+        for order, effect in enumerate(node.get("eff") or []):  # type: ignore[union-attr]
+            events.append((int(effect["ln"]), order, "effect", effect))
+        for line, _order, kind, target in sorted(events, key=lambda t: (t[0], t[1])):
+            if len(steps) >= max_steps:
+                break
+            steps.append(
+                {"depth": depth, "from": idx, "kind": kind, "target": target, "line": line}
+            )
+            if kind == "call":
+                walk(int(target), depth + 1)  # type: ignore[arg-type]
+        active.discard(idx)
+
+    walk(root_index, 0)
+    return steps
 
 
 def call_forest(
@@ -300,9 +372,11 @@ def find_node(payload: Dict[str, object], needle: str) -> Optional[int]:
     nodes = payload["nodes"]  # type: ignore[index]
     low = needle.lower()
     for n in nodes:  # exact first
-        if needle in (n["id"], n.get("qual"), n["name"]):
+        # `pkg.mod.func` is what a person types; `pkg.mod:func` is the id
+        dotted = f"{n['module']}.{n.get('qual')}"
+        if needle in (n["id"], n.get("qual"), n["name"], dotted):
             return int(n["i"])
     for n in nodes:
-        if low in str(n["id"]).lower():
+        if low in str(n["id"]).lower() or low in f"{n['module']}.{n.get('qual')}".lower():
             return int(n["i"])
     return None
