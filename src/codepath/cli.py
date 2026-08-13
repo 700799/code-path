@@ -18,7 +18,7 @@ from . import __version__
 from .analyze import PROFILES, ScanOptions, scan
 from .report import build_payload, find_node
 
-COMMANDS = ("scan", "brief", "dead", "api", "trace", "mcp", "init-skill", "version")
+COMMANDS = ("scan", "brief", "dead", "api", "trace", "legend", "mcp", "init-skill", "version")
 
 EPILOG = """\
 examples:
@@ -28,6 +28,7 @@ examples:
   codepath brief --budget 3000          markdown digest sized for an agent
   codepath dead --fail-on-dead 0        fail CI when anything is uncalled
   codepath trace main --depth 5         print the call tree under main()
+  codepath legend                       what every symbol and colour means
   codepath scan -f mermaid -o flow.mmd  diagram for a PR description
 """
 
@@ -108,6 +109,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="how many hops the CALL FLOW section fans out (default: 3)")
     txt.add_argument("--no-flow", action="store_true",
                      help="omit the CALL FLOW section, just the metrics dashboard")
+    txt.add_argument("--style", choices=("dense", "classic"), default="dense",
+                     help="dense: condensed rail with symbols and behaviour codes "
+                     "(default). classic: plain indented tree")
+    txt.add_argument("--no-legend", action="store_true",
+                     help="omit the symbol key from the CALL FLOW header")
 
     sp_brief = sub.add_parser("brief", help="markdown digest sized for an agent's context")
     common(sp_brief, with_format=False)
@@ -138,6 +144,13 @@ def build_parser() -> argparse.ArgumentParser:
                           help="ANSI color (default: auto)")
     sp_trace.add_argument("--charset", choices=("auto", "unicode", "ascii"), default="auto",
                           help="glyph set (default: auto — ASCII when writing to a file)")
+    sp_trace.add_argument("--style", choices=("dense", "classic"), default="dense",
+                          help="dense rail (default) or the plain indented tree")
+
+    sp_legend = sub.add_parser("legend", help="print the symbol and colour reference chart")
+    sp_legend.add_argument("--color", choices=("auto", "always", "never"), default="auto")
+    sp_legend.add_argument("--charset", choices=("auto", "unicode", "ascii"), default="auto")
+    sp_legend.add_argument("--out", "-o", metavar="PATH")
 
     sub.add_parser("mcp", help="run as an MCP server over stdio")
 
@@ -234,12 +247,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
     elif fmt == "dot":
         text = dot_render.render(payload, rankdir=args.direction)
     else:
-        from .render.display import resolve_display
+        from .render.display import layout_width, resolve_display
 
         color, charset = resolve_display(args.color, args.charset, out)
         text = text_render.render(
             payload, color=color, charset=charset,
             show_flow=not args.no_flow, tree_depth=args.tree_depth,
+            style=args.style, show_legend=not args.no_legend,
+            width=layout_width(out),
         )
 
     _emit(text, out, open_browser=args.open_browser, quiet=args.quiet)
@@ -395,13 +410,23 @@ def cmd_trace(args: argparse.Namespace) -> int:
             indent=2, default=str,
         )
     else:
-        from .render.display import resolve_display
+        from .render.display import layout_width, resolve_display
 
         color, charset = resolve_display(args.color, args.charset, args.out)
         text = text_render.render_tree(
             payload, idx, max_depth=args.depth, color=color, charset=charset,
+            style=args.style, width=layout_width(args.out),
         )
     _emit(text, args.out)
+    return 0
+
+
+def cmd_legend(args: argparse.Namespace) -> int:
+    from .render.display import layout_width, resolve_display
+    from .render.text import render_legend
+
+    color, charset = resolve_display(args.color, args.charset, args.out)
+    _emit(render_legend(color=color, charset=charset, width=layout_width(args.out)), args.out)
     return 0
 
 
@@ -430,6 +455,7 @@ DISPATCH = {
     "dead": cmd_dead,
     "api": cmd_api,
     "trace": cmd_trace,
+    "legend": cmd_legend,
     "mcp": cmd_mcp,
     "init-skill": cmd_init_skill,
 }

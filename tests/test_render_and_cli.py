@@ -72,8 +72,8 @@ def test_text_render_no_flow_omits_section(payload):
 def test_text_render_ascii_charset_is_pure_7bit(payload):
     out = text_render.render(payload, color=False, charset="ascii")
     assert all(ord(ch) < 128 for ch in out), "ascii charset must not emit any non-ASCII glyph"
-    # and it should still have used the ascii tree-branch convention somewhere
-    assert "|--" in out or "`--" in out
+    # and it should still have used the ascii branch convention somewhere
+    assert "|->" in out or "`->" in out
 
 
 def test_text_render_unicode_charset_uses_box_drawing(payload):
@@ -133,7 +133,14 @@ def test_tree_render_ascii_charset(payload):
     idx = find_node(payload, "create_order")
     out = text_render.render_tree(payload, idx, charset="ascii")
     assert all(ord(ch) < 128 for ch in out)
+    assert "|->" in out or "`->" in out
+
+
+def test_tree_render_classic_style_keeps_the_plain_tree(payload):
+    idx = find_node(payload, "create_order")
+    out = text_render.render_tree(payload, idx, charset="ascii", style="classic")
     assert "|--" in out or "`--" in out
+    assert "|->" not in out
 
 
 def test_call_forest_dedups_across_roots(payload):
@@ -328,6 +335,161 @@ def test_mcp_bad_path_does_not_raise():
     assert reply["result"]["content"][0]["text"]
 
 
+# ---------------------------------------------------------------- dense rail
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _flow_section(out):
+    """Just the CALL FLOW block, up to whatever section header follows it."""
+    lines = [ANSI.sub("", line) for line in out.splitlines()]
+    start = next(i for i, line in enumerate(lines) if "CALL FLOW" in line)
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^  [A-Z][A-Z ]+", lines[i]):
+            end = i
+            break
+    return "\n".join(lines[start:end])
+
+
+def test_dense_rail_uses_diamonds_and_arrows(payload):
+    out = text_render.render(payload, color=False, charset="unicode")
+    flow = _flow_section(out)
+    assert "◆" in flow
+    assert "├─→" in flow or "└─→" in flow
+    assert "_____" in flow, "the underscore leader should run to the file:line column"
+
+
+def test_dense_rail_shows_behaviour_codes_and_risk(payload):
+    flow = _flow_section(text_render.render(payload, color=False, charset="ascii"))
+    assert "HTTP" in flow and "DB" in flow and "LLM" in flow
+    assert "! tls-disabled" in flow, "a risk should be called out on the owning line"
+    assert "> POST /orders" in flow, "a route should be called out on its handler"
+
+
+def test_dense_rail_drops_the_redundant_module_prefix(payload):
+    flow = _flow_section(text_render.render(payload, color=False, charset="ascii"))
+    assert "create_order" in flow
+    assert "sample_app.api.create_order" not in flow, "file:line already locates it"
+
+
+@pytest.mark.parametrize("color", [False, True])
+def test_dense_rail_columns_align_with_colour_on_or_off(payload, color):
+    """Padding must be measured on plain text; ANSI escapes are zero-width.
+
+    This is the regression guard for the one bug that is invisible until
+    someone turns colour on.
+    """
+    out = text_render.render(payload, color=color, charset="unicode", width=100)
+    columns = set()
+    for line in _flow_section(out).splitlines():
+        plain = ANSI.sub("", line)
+        match = re.search(r"\S+\.py:\d+", plain)
+        if match:
+            columns.add(match.start())
+    assert len(columns) == 1, f"file:line drifted across columns {sorted(columns)}"
+
+
+def test_dense_rail_truncates_long_names_from_the_left(payload):
+    """The tail of a qualname identifies it; the head is the expendable part."""
+    narrow = text_render.render(payload, color=False, charset="unicode", width=64)
+    for line in _flow_section(narrow).splitlines():
+        assert len(line) <= 100, "a narrow layout must not overflow"
+    assert "…" in narrow or "_row_to_dict" in narrow
+
+
+def test_dense_rail_keeps_columns_aligned_with_deep_paths(tmp_path):
+    """A nested module makes file:line far longer than a flat one. Sizing that
+    column to the data (and trimming what is still too long) is what keeps the
+    whole section in true."""
+    from codepath import scan_project
+
+    deep = tmp_path / "app" / "services" / "billing" / "internal"
+    deep.mkdir(parents=True)
+    (tmp_path / "app" / "__init__.py").write_text("")
+    (tmp_path / "app" / "services" / "__init__.py").write_text("")
+    (tmp_path / "app" / "services" / "billing" / "__init__.py").write_text("")
+    (deep / "__init__.py").write_text("")
+    (deep / "reconciliation_engine.py").write_text(
+        "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n\n\n"
+        "if __name__ == '__main__':\n    main()\n"
+    )
+    report = scan_project([str(tmp_path)])
+    out = text_render.render(report, color=False, charset="unicode", width=100)
+
+    columns = set()
+    for line in _flow_section(out).splitlines():
+        match = re.search(r"[\w./…]+\.py:\d+", line)
+        if match:
+            columns.add(match.start())
+    assert len(columns) <= 1, f"deep paths drifted the column: {sorted(columns)}"
+
+
+def test_dense_style_replaces_the_entrypoint_list(payload):
+    """The flow roots at the entrypoints and says how each is reached, so a
+    separate list would be the same information twice."""
+    dense = text_render.render(payload, color=False)
+    assert "ENTRYPOINTS" not in dense
+    assert "ENTRYPOINTS" in text_render.render(payload, color=False, show_flow=False)
+    assert "ENTRYPOINTS" in text_render.render(payload, color=False, style="classic")
+
+
+def test_classic_style_is_still_available(payload):
+    out = text_render.render(payload, color=False, charset="ascii", style="classic")
+    assert "|--" in out or "`--" in out
+    assert "◆" not in out
+
+
+# -------------------------------------------------------------------- legend
+
+
+def test_inline_legend_lists_only_symbols_present(payload):
+    flow = _flow_section(text_render.render(payload, color=False, charset="ascii"))
+    header = flow.splitlines()[0]
+    assert "entry" in header and "route" in header and "risk" in header
+    assert "HTTP" in header and "DB" in header and "LLM" in header
+    assert "CLOUD" not in header, "the fixture makes no cloud calls, so it must not appear"
+
+
+def test_no_legend_suppresses_it(payload):
+    header = _flow_section(
+        text_render.render(payload, color=False, charset="ascii", show_legend=False)
+    ).splitlines()[0]
+    assert "HTTP" not in header
+
+
+def test_legend_chart_covers_every_behaviour_code():
+    from codepath.render.display import EFFECT_CODES
+
+    out = text_render.render_legend(color=False, charset="ascii")
+    for code in set(EFFECT_CODES.values()):
+        assert code in out, f"{code} missing from the reference chart"
+    assert "STRUCTURE" in out and "STATUS" in out and "BEHAVIOUR" in out
+
+
+def test_legend_chart_is_pure_ascii_in_ascii_charset():
+    out = text_render.render_legend(color=False, charset="ascii")
+    assert all(ord(ch) < 128 for ch in out)
+
+
+def test_cli_legend_command(capsys):
+    assert main(["legend"]) == 0
+    out = capsys.readouterr().out
+    assert "codepath symbol reference" in out
+    assert "HTTP" in out
+
+
+def test_cli_style_classic(capsys):
+    assert main(["scan", str(FIXTURE), "-f", "text", "--style", "classic"]) == 0
+    assert "◆" not in capsys.readouterr().out
+
+
+def test_cli_no_legend(capsys):
+    assert main(["scan", str(FIXTURE), "-f", "text", "--no-legend"]) == 0
+    header = _flow_section(capsys.readouterr().out).splitlines()[0]
+    assert "HTTP" not in header
+
+
 # ------------------------------------------------------------------- display
 
 
@@ -392,6 +554,28 @@ def test_color_explicit_always_wins():
     stream = _FakeStream(isatty=False, encoding="utf-8")
     assert detect_color(True, out_path=None, stream=stream) is True
     assert detect_color(False, out_path=None, stream=stream) is False
+
+
+def test_layout_width_is_fixed_for_a_file(monkeypatch):
+    """A saved report must not depend on the terminal it was generated in,
+    or the same command produces different bytes on different machines."""
+    from codepath.render.display import FILE_WIDTH, layout_width
+
+    monkeypatch.setenv("COLUMNS", "40")
+    assert layout_width("report.txt") == FILE_WIDTH
+    monkeypatch.setenv("COLUMNS", "200")
+    assert layout_width("report.txt") == FILE_WIDTH
+
+
+def test_cli_text_file_is_width_deterministic(tmp_path, monkeypatch):
+    narrow, wide = tmp_path / "a.txt", tmp_path / "b.txt"
+    monkeypatch.setenv("COLUMNS", "40")
+    assert main(["scan", str(FIXTURE), "-f", "text", "-o", str(narrow), "-q"]) == 0
+    monkeypatch.setenv("COLUMNS", "200")
+    assert main(["scan", str(FIXTURE), "-f", "text", "-o", str(wide), "-q"]) == 0
+    # the embedded scan duration is genuinely variable; the layout must not be
+    scrub = lambda text: re.sub(r"scanned in \d+ms", "scanned in Xms", text)  # noqa: E731
+    assert scrub(narrow.read_text()) == scrub(wide.read_text())
 
 
 def test_resolve_display_maps_cli_choices(monkeypatch):

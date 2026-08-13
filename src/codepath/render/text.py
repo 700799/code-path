@@ -12,13 +12,12 @@ see.
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import textwrap
 from typing import Dict, List, Optional
 
 from ..report import call_forest, call_tree, node_label, node_ref
-from .display import GLYPHS
+from .display import EFFECT_CODES, EFFECT_HELP, GLYPHS, layout_width
 
 RESET = "\033[0m"
 DIM = "\033[2m"
@@ -50,9 +49,160 @@ class Painter:
         return "".join(codes) + text + RESET
 
 
+# Behaviour codes carry a colour, but the code text always says the same thing —
+# colour is a second channel here, never the only one, so the no-colour and
+# ASCII paths lose nothing.
+EFFECT_COLORS = {
+    "HTTP": CYAN, "NET": CYAN,
+    "LLM": MAGENTA, "ML": MAGENTA,
+    "DB": GREEN, "CACHE": GREEN,
+    "FS": YELLOW,
+    "PROC": RED,
+    "CLOUD": BLUE, "QUEUE": BLUE, "API": BLUE,
+    "ENV": DIM, "CRY": DIM, "IO": DIM,
+}
+
+LOC_W = 14
+MAX_LOC_W = 26
+CODES_W = 12
+
+
 def _bar(pct: float, glyphs: Dict[str, str], width: int = 24) -> str:
     filled = int(round(width * max(0.0, min(100.0, pct)) / 100.0))
     return glyphs["bar_full"] * filled + glyphs["bar_empty"] * (width - filled)
+
+
+def _truncate_left(text: str, limit: int, ellipsis: str) -> str:
+    """Trim from the front, keeping the tail.
+
+    For a qualname the trailing part is the identifying bit — losing
+    ``OrderStore.`` off ``OrderStore._row_to_dict`` still reads; losing
+    ``_row_to_dict`` does not.
+    """
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= len(ellipsis):
+        return text[-limit:]
+    return ellipsis + text[-(limit - len(ellipsis)):]
+
+
+def _effect_codes(node: Dict[str, object]) -> List[str]:
+    return sorted({
+        EFFECT_CODES.get(str(e.get("k")), str(e.get("k")).upper()[:5])
+        for e in (node.get("eff") or [])  # type: ignore[union-attr]
+    })
+
+
+def measure_loc_width(rows: List[Dict[str, object]]) -> int:
+    """Widest ``file:line`` among these rows, clamped so one deep path cannot
+    eat the whole line."""
+    return min(MAX_LOC_W, max((len(node_ref(r["node"])) for r in rows), default=LOC_W))
+
+
+def _paint_code(c: Painter, code: str) -> str:
+    color = EFFECT_COLORS.get(code)
+    return c(code, color) if color else code
+
+
+def _format_rail_rows(
+    rows: List[Dict[str, object]],
+    glyphs: Dict[str, str],
+    c: Painter,
+    risks_by_node: Optional[Dict[int, List[Dict[str, object]]]] = None,
+    width: int = 100,
+    loc_w: Optional[int] = None,
+) -> List[str]:
+    """The dense rail: one line per function, columns that scan vertically.
+
+    Every cell is measured on its plain text and coloured afterwards. Padding a
+    string that already carries ANSI escapes silently widens the cell by the
+    length of the escape sequence and walks the columns out of alignment, which
+    is invisible until someone turns colour on.
+    """
+    risks_by_node = risks_by_node or {}
+    # size the location column to the paths actually present: a nested module
+    # like `pkg/sub/__init__.py:120` blows a fixed width and drags every
+    # column after it out of true. Callers rendering several trees into one
+    # section pass a width measured across all of them, so the column does not
+    # jump between trees.
+    if loc_w is None:
+        loc_w = max(LOC_W, measure_loc_width(rows))
+    name_w = max(24, min(52, width - (loc_w + CODES_W + 22)))
+    out: List[str] = []
+
+    for row in rows:
+        n: Dict[str, object] = row["node"]  # type: ignore[assignment]
+        last: List[bool] = row["last"]  # type: ignore[assignment]
+
+        # -- branch / marker ------------------------------------------
+        if last:
+            branch = "  "
+            for i, is_last in enumerate(last):
+                if i == len(last) - 1:
+                    branch += glyphs["arrow_last"] if is_last else glyphs["arrow_mid"]
+                else:
+                    branch += glyphs["arrow_blank"] if is_last else glyphs["arrow_vert"]
+            branch_painted = c(branch, DIM)
+        else:
+            marker = glyphs["entry"] if n.get("entry") else glyphs["node"]
+            branch = marker + " "
+            branch_painted = c(marker, BLUE if n.get("entry") else DIM) + " "
+
+        # -- name ------------------------------------------------------
+        name = str(n.get("qual") or n.get("name"))
+        if n.get("kind") == "module":
+            name = str(n.get("module"))
+        # leave room for the space and at least one leader character, so a name
+        # that exactly fills the column cannot push file:line a column right
+        name = _truncate_left(name, max(4, name_w - len(branch) - 2), glyphs["ellipsis"])
+        name_painted = c(name, RED) if n.get("dead") else name
+
+        # -- leader ----------------------------------------------------
+        plain_left = branch + name + " "
+        fill = max(1, name_w - len(plain_left))
+        leader = c(glyphs["leader"] * fill, DIM)
+
+        # -- location --------------------------------------------------
+        # trim a long path from the front too — the filename and line are the
+        # part you navigate with
+        loc = _truncate_left(node_ref(n), loc_w, glyphs["ellipsis"])
+        loc_painted = c(loc.ljust(loc_w), DIM)
+
+        # -- behaviour codes -------------------------------------------
+        codes = _effect_codes(n)
+        shown, extra = codes[:3], len(codes) - len(codes[:3])
+        codes_plain = " ".join(shown) + (f"+{extra}" if extra else "")
+        codes_painted = " ".join(_paint_code(c, code) for code in shown)
+        if extra:
+            codes_painted += c(f"+{extra}", DIM)
+        codes_cell = codes_painted + " " * max(0, CODES_W - len(codes_plain))
+
+        # -- trailing markers ------------------------------------------
+        marks: List[str] = []
+        routes = n.get("routes") or []
+        if routes:
+            r = routes[0]  # type: ignore[index]
+            marks.append(c(f"{glyphs['route']} {r['m']} {r['p']}", MAGENTA))
+        if not last and n.get("entry") and not routes:
+            # a root reached some other way than a route still says how
+            marks.append(c(str(n["entry"]), DIM))
+        risks = risks_by_node.get(int(n["i"]), []) if "i" in n else []
+        if risks:
+            marks.append(c(f"{glyphs['risk']} {risks[0]['code']}", RED, BOLD))
+        if n.get("dead"):
+            marks.append(c(f"{glyphs['dead']} {n['dead']}", RED))
+        if n.get("stub"):
+            marks.append(c(f"{glyphs['stub']} stub", YELLOW))
+        if row["repeat"]:
+            marks.append(c(glyphs["repeat"], DIM))
+
+        line = f"{branch_painted}{name_painted} {leader} {loc_painted} {codes_cell}"
+        if marks:
+            line += " " + " ".join(marks)
+        out.append(line.rstrip())
+    return out
 
 
 def _format_tree_rows(
@@ -91,6 +241,105 @@ def _format_tree_rows(
     return out
 
 
+def _legend_line(
+    forest,
+    risks_by_node: Dict[int, List[Dict[str, object]]],
+    glyphs: Dict[str, str],
+    c: Painter,
+):
+    """A one-line key for exactly the symbols this report actually used.
+
+    Showing the full vocabulary on every report would be noise; a project with
+    no model calls should never have to wonder what LLM means.
+    """
+    nodes = [row["node"] for _root, rows in forest for row in rows]
+    repeats = any(row["repeat"] for _root, rows in forest for row in rows)
+    entries = any(n.get("entry") for n in nodes)
+
+    items: List[tuple] = []
+    if entries:
+        items.append((f"{glyphs['entry']} entry", c(glyphs["entry"], BLUE) + " entry"))
+    if any(n.get("routes") for n in nodes):
+        items.append((f"{glyphs['route']} route", c(glyphs["route"], MAGENTA) + " route"))
+    if any(int(n["i"]) in risks_by_node for n in nodes if "i" in n):
+        items.append((f"{glyphs['risk']} risk", c(glyphs["risk"], RED, BOLD) + " risk"))
+    if any(n.get("dead") for n in nodes):
+        items.append((f"{glyphs['dead']} dead", c(glyphs["dead"], RED) + " dead"))
+    if any(n.get("stub") for n in nodes):
+        items.append((f"{glyphs['stub']} stub", c(glyphs["stub"], YELLOW) + " stub"))
+    if repeats:
+        items.append((f"{glyphs['repeat']} seen", c(glyphs["repeat"], DIM) + " seen"))
+
+    codes = sorted({code for n in nodes for code in _effect_codes(n)})
+    if codes:
+        items.append((" ".join(codes), " ".join(_paint_code(c, code) for code in codes)))
+
+    if not items:
+        return "", ""
+    return "  ".join(p for p, _ in items), "  ".join(painted for _, painted in items)
+
+
+def render_legend(
+    color: Optional[bool] = None,
+    charset: Optional[str] = None,
+    width: int = 100,
+) -> str:
+    """The full reference chart behind ``codepath legend``."""
+    c = Painter(_color_enabled() if color is None else color)
+    g = GLYPHS[charset or "unicode"]
+    inner = min(74, max(58, width - 4))
+
+    def box(text_plain: str, text_painted: Optional[str] = None) -> str:
+        painted = text_painted if text_painted is not None else text_plain
+        pad = " " * max(0, inner - len(text_plain))
+        return f"  {c(g['box_v'], DIM)} {painted}{pad} {c(g['box_v'], DIM)}"
+
+    out: List[str] = []
+    out.append("  " + c(g["box_tl"] + g["box_h"] * (inner + 2) + g["box_tr"], DIM))
+    out.append(box("codepath symbol reference", c("codepath symbol reference", BOLD)))
+    out.append(box(""))
+
+    out.append(box("STRUCTURE", c("STRUCTURE", BOLD)))
+    for sym, desc, col in (
+        (g["entry"], "entrypoint - execution starts here", BLUE),
+        (g["node"], "function (root of a trace)", None),
+        (g["arrow_mid"].strip(), "calls", None),
+        (g["arrow_last"].strip(), "calls (last child)", None),
+        (g["repeat"], "already shown above, not expanded again", None),
+        (g["leader"] * 3, "leader to the file:line column", None),
+    ):
+        plain = f"  {sym:<5} {desc}"
+        painted = f"  {c(sym, col) if col else sym}{' ' * max(0, 5 - len(sym))} {desc}"
+        out.append(box(plain, painted))
+
+    out.append(box(""))
+    out.append(box("STATUS", c("STATUS", BOLD)))
+    for sym, desc, col in (
+        (g["risk"], "risk flag (shell=True, verify=False, eval, ...)", RED),
+        (g["dead"], "uncalled - nothing in this project reaches it", RED),
+        (g["stub"], "stub - empty body or NotImplementedError", YELLOW),
+        (g["route"], "exposed as a route, command, or task", MAGENTA),
+    ):
+        plain = f"  {sym:<5} {desc}"
+        painted = f"  {c(sym, col)}{' ' * max(0, 5 - len(sym))} {desc}"
+        out.append(box(plain, painted))
+
+    out.append(box(""))
+    out.append(box("BEHAVIOUR - what a function reaches out to",
+                   c("BEHAVIOUR", BOLD) + " - what a function reaches out to"))
+    for code in sorted(set(EFFECT_CODES.values())):
+        desc = EFFECT_HELP.get(code, "")
+        plain = f"  {code:<6} {desc}"
+        painted = f"  {_paint_code(c, code)}{' ' * max(0, 6 - len(code))} {desc}"
+        out.append(box(plain, painted))
+
+    out.append("  " + c(g["box_bl"] + g["box_h"] * (inner + 2) + g["box_br"], DIM))
+    out.append("")
+    out.append(c("  Colour is a second channel only - every symbol and code reads", DIM))
+    out.append(c("  the same with --color never or --charset ascii.", DIM))
+    return "\n".join(out) + "\n"
+
+
 def render(
     payload: Dict[str, object],
     color: Optional[bool] = None,
@@ -98,6 +347,9 @@ def render(
     top: int = 12,
     show_flow: bool = True,
     tree_depth: int = 3,
+    style: str = "dense",
+    show_legend: bool = True,
+    width: Optional[int] = None,
 ) -> str:
     c = Painter(_color_enabled() if color is None else color)
     glyphs = GLYPHS[charset or "unicode"]
@@ -107,7 +359,10 @@ def render(
     meta: Dict[str, object] = payload["meta"]  # type: ignore[assignment]
     nodes: List[Dict[str, object]] = payload["nodes"]  # type: ignore[assignment]
     findings: Dict[str, object] = payload["findings"]  # type: ignore[assignment]
-    width = min(shutil.get_terminal_size((100, 24)).columns, 110)
+    width = layout_width() if width is None else width
+    risks_by_node: Dict[int, List[Dict[str, object]]] = {}
+    for risk in findings["risks"]:  # type: ignore[union-attr]
+        risks_by_node.setdefault(int(risk["n"]), []).append(risk)
     out: List[str] = []
 
     out.append(c(f"codepath {dot} {meta['root']}", BOLD))
@@ -156,13 +411,19 @@ def render(
         providers = ", ".join(
             f"{k} ({v})" for k, v in list(m["providers"].items())[:10]  # type: ignore[union-attr]
         )
-        out.append(c("  EXTERNAL SERVICES  ", BOLD) + providers)
+        out.append(c("  EXTERNAL SERVICES", BOLD))
+        out.extend(
+            "    " + line
+            for line in textwrap.wrap(providers, width=max(40, width - 6)) or [""]
+        )
         out.append("")
 
     # -- entrypoints -----------------------------------------------------
     entry_idx: List[int] = payload["entrypoints"]  # type: ignore[assignment]
     real_entries = [i for i in entry_idx if nodes[i].get("entry") != "import-time"]
-    if real_entries:
+    # in dense style the call flow already roots at these and names how each is
+    # reached, so a separate list would just say it twice
+    if real_entries and not (style == "dense" and show_flow):
         out.append(c("  ENTRYPOINTS", BOLD))
         for i in real_entries[:top]:
             n = nodes[i]
@@ -177,13 +438,32 @@ def render(
     if show_flow and real_entries:
         forest = call_forest(payload, real_entries[:top], max_depth=tree_depth)
         shown = sum(len(rows) for _, rows in forest)
-        out.append(c("  CALL FLOW", BOLD))
+        header = "  CALL FLOW"
+        legend_plain, legend_painted = ("", "")
+        if show_legend and style == "dense":
+            legend_plain, legend_painted = _legend_line(forest, risks_by_node, glyphs, c)
+        if legend_plain:
+            gap = max(2, width - len(header) - len(legend_plain) - 2)
+            out.append(c(header, BOLD) + " " * gap + legend_painted)
+        else:
+            out.append(c(header, BOLD))
+        out.append("")
+        flow_loc_w = max(
+            LOC_W, measure_loc_width([r for _root, rows in forest for r in rows])
+        )
         for tree_num, (_root, rows) in enumerate(forest):
             if not rows:
                 continue
             if tree_num > 0:
                 out.append("")
-            out.extend(f"    {line}" for line in _format_tree_rows(rows, glyphs, c))
+            if style == "dense":
+                lines = _format_rail_rows(
+                    rows, glyphs, c, risks_by_node, width - 4, loc_w=flow_loc_w
+                )
+            else:
+                lines = _format_tree_rows(rows, glyphs, c)
+            out.extend(f"  {line}" for line in lines)
+        out.append("")
         if len(real_entries) > len(forest):
             out.append(c(f"    {e} {len(real_entries) - len(forest)} more entrypoint(s) not shown", DIM))
         out.append(
@@ -199,16 +479,21 @@ def render(
     dead: List[int] = findings["dead"]  # type: ignore[assignment]
     if dead:
         out.append(c(f"  UNCALLED FUNCTIONS ({len(dead)})", BOLD))
+        name_w = max(24, min(52, width - 44))
         for i in dead[:top]:
             n = nodes[i]
             conf = str(n.get("dead"))
             col = RED if conf == "certain" else (YELLOW if conf == "likely" else DIM)
+            label = str(n.get("qual") or n.get("name")) if style == "dense" else node_label(n)
+            label = _truncate_left(label, name_w - 1, e)
+            fill = max(1, name_w - len(label) - 1)
             out.append(
-                f"    {c(conf.ljust(8), col)} {node_label(n):<48.48} "
-                f"{c(str(n['loc']) + ' loc', DIM)}  {c(node_ref(n), DIM)}"
+                f"    {c(glyphs['dead'], col)} {c(conf.ljust(8), col)} {label} "
+                f"{c(glyphs['leader'] * fill, DIM)} {c(node_ref(n).ljust(LOC_W), DIM)} "
+                f"{c(str(n['loc']) + ' loc', DIM)}"
             )
             if n.get("why"):
-                out.append(c(f"             {n['why']}", DIM))
+                out.append(c(f"      {' ' * 9}{n['why']}", DIM))
         if len(dead) > top:
             out.append(c(f"    {e} {len(dead) - top} more (use --format json or the HTML report)", DIM))
         out.append("")
@@ -220,38 +505,60 @@ def render(
             head = nodes[cluster[0]]
             names = ", ".join(str(nodes[i]["name"]) for i in cluster[:6])
             more = f" +{len(cluster) - 6}" if len(cluster) > 6 else ""
-            out.append(f"    {len(cluster):>3} functions in {head['module']}: {names}{more}")
+            head_text = f"    {len(cluster):>3} functions in {head['module']}: "
+            names = textwrap.shorten(
+                names + more, width=max(30, width - len(head_text)), placeholder=f" {e}"
+            )
+            out.append(head_text + names)
         out.append("")
 
     # -- risks -----------------------------------------------------------
     risks: List[Dict[str, object]] = findings["risks"]  # type: ignore[assignment]
     if risks:
         out.append(c(f"  RISK FLAGS ({len(risks)})", BOLD))
-        for r in risks[:top]:
+        shown_risks = risks[:top]
+        loc_w = min(
+            MAX_LOC_W,
+            max(len(f"{nodes[int(r['n'])]['file']}:{r['line']}") for r in shown_risks),
+        )
+        msg_w = max(30, width - loc_w - 20)
+        for r in shown_risks:
             n = nodes[int(r["n"])]
             col = RED if r["sev"] == "high" else YELLOW
-            msg = textwrap.shorten(str(r["msg"]), width=max(30, width - 30), placeholder=f" {e}")
+            msg = textwrap.shorten(str(r["msg"]), width=msg_w, placeholder=f" {e}")
+            fill = max(1, msg_w - len(msg) + 1)
+            loc = f"{n['file']}:{r['line']}"
             out.append(
-                f"    {c(str(r['sev']).ljust(6), col)} {msg}\n"
-                f"           {c(n['file'] + ':' + str(r['line']), DIM)}"
+                f"    {c(glyphs['risk'], col)} {c(str(r['sev']).ljust(6), col)} {msg} "
+                f"{c(glyphs['leader'] * fill, DIM)} {c(loc, DIM)}"
             )
         out.append("")
 
     hotspots: List[int] = findings["hotspots"]  # type: ignore[assignment]
     if hotspots:
         out.append(c("  COMPLEXITY HOTSPOTS", BOLD))
+        name_w = max(24, min(52, width - 44))
         for i in hotspots[:top // 2 or 5]:
             n = nodes[i]
+            label = str(n.get("qual") or n.get("name")) if style == "dense" else node_label(n)
+            label = _truncate_left(label, name_w - 1, e)
+            fill = max(1, name_w - len(label) - 1)
+            col = YELLOW if int(n["cx"]) >= int(payload["thresholds"]["complex"]) else None  # type: ignore[index]
+            cx = f"cx {str(n['cx']).rjust(3)}"
             out.append(
-                f"    cx {str(n['cx']).rjust(3)}  {node_label(n):<48.48} "
-                f"{c(node_ref(n), DIM)}"
+                f"    {c(cx, col) if col else cx}  {label} "
+                f"{c(glyphs['leader'] * fill, DIM)} {c(node_ref(n), DIM)}"
             )
         out.append("")
 
     if findings.get("orphan_modules"):
         mods = findings["orphan_modules"]  # type: ignore[assignment]
         out.append(c(f"  MODULES NOTHING IMPORTS ({len(mods)})", BOLD))
-        out.append("    " + ", ".join(str(x) for x in mods[:10]))
+        joined = ", ".join(str(x) for x in mods[:10])
+        out.extend(
+            "    " + line
+            for line in textwrap.wrap(joined, width=max(40, width - 6)) or [""]
+        )
         out.append("")
 
     if meta.get("truncated"):
@@ -274,9 +581,19 @@ def render_tree(
     max_depth: int = 4,
     color: Optional[bool] = None,
     charset: Optional[str] = None,
+    style: str = "dense",
+    width: Optional[int] = None,
 ) -> str:
     """ASCII call tree — the terminal version of fanning a node out."""
     c = Painter(_color_enabled() if color is None else color)
     glyphs = GLYPHS[charset or "unicode"]
+    width = layout_width() if width is None else width
     rows = call_tree(payload, root_index, max_depth=max_depth)
-    return "\n".join(_format_tree_rows(rows, glyphs, c)) + "\n"
+    if style == "dense":
+        risks_by_node: Dict[int, List[Dict[str, object]]] = {}
+        for risk in payload["findings"]["risks"]:  # type: ignore[index]
+            risks_by_node.setdefault(int(risk["n"]), []).append(risk)
+        lines = _format_rail_rows(rows, glyphs, c, risks_by_node, width)
+    else:
+        lines = _format_tree_rows(rows, glyphs, c)
+    return "\n".join(lines) + "\n"

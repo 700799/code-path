@@ -13,9 +13,13 @@ inventing new punctuation — it is a well-tested, widely recognised choice.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
+# Unicode picks stay inside box-drawing, geometric shapes and arrows — the
+# blocks with the widest font coverage. Anything more exotic renders as a
+# replacement box on plenty of real terminals, which defeats the point.
 GLYPHS = {
     "unicode": {
         "bar_full": "█",
@@ -27,6 +31,26 @@ GLYPHS = {
         "repeat": "↺",
         "ellipsis": "…",
         "dot": "·",
+        # -- dense rail ------------------------------------------------
+        "entry": "◆",
+        "node": "◇",
+        "arrow_last": "└─→ ",
+        "arrow_mid": "├─→ ",
+        "arrow_vert": "│   ",
+        "arrow_blank": "    ",
+        "leader": "_",
+        "rule": "─",
+        "route": "▸",
+        "risk": "!",
+        "dead": "✗",
+        "stub": "~",
+        "callout": "◀──",
+        "box_h": "─",
+        "box_v": "│",
+        "box_tl": "┌",
+        "box_tr": "┐",
+        "box_bl": "└",
+        "box_br": "┘",
     },
     "ascii": {
         "bar_full": "#",
@@ -38,8 +62,83 @@ GLYPHS = {
         "repeat": "(*)",
         "ellipsis": "...",
         "dot": "-",
+        # -- dense rail ------------------------------------------------
+        "entry": "*",
+        "node": "o",
+        "arrow_last": "`-> ",
+        "arrow_mid": "|-> ",
+        "arrow_vert": "|   ",
+        "arrow_blank": "    ",
+        "leader": "_",
+        "rule": "-",
+        "route": ">",
+        "risk": "!",
+        "dead": "x",
+        "stub": "~",
+        "callout": "<--",
+        "box_h": "-",
+        "box_v": "|",
+        "box_tl": "+",
+        "box_tr": "+",
+        "box_bl": "+",
+        "box_br": "+",
     },
 }
+
+# Effect kind (from signatures.py) -> the short code shown on the rail.
+# Kept to five characters so the behaviour column stays narrow.
+EFFECT_CODES: Dict[str, str] = {
+    "http": "HTTP",
+    "llm": "LLM",
+    "db": "DB",
+    "cache": "CACHE",
+    "cloud": "CLOUD",
+    "queue": "QUEUE",
+    "fs": "FS",
+    "process": "PROC",
+    "net": "NET",
+    "crypto": "CRY",
+    "env": "ENV",
+    "ml": "ML",
+    "api": "API",
+    "io": "IO",
+}
+
+# What each code means, for the reference chart.
+EFFECT_HELP: Dict[str, str] = {
+    "HTTP": "outbound http request",
+    "LLM": "model provider",
+    "DB": "database / vector store",
+    "CACHE": "redis / memcached",
+    "CLOUD": "aws / gcp / azure sdk",
+    "QUEUE": "celery / kafka / rabbitmq",
+    "FS": "filesystem read or write",
+    "PROC": "subprocess / shell",
+    "NET": "socket / smtp / ssh",
+    "CRY": "hashing / signing / jwt",
+    "ENV": "environment / secrets",
+    "ML": "local model / tensor library",
+    "API": "third-party product api",
+    "IO": "stdin / console",
+}
+
+FILE_WIDTH = 100
+MAX_TERMINAL_WIDTH = 110
+
+
+def layout_width(out_path: Optional[str] = None, fallback: int = FILE_WIDTH) -> int:
+    """How wide the text report may lay itself out.
+
+    A file gets a fixed width on purpose: the same command must produce the
+    same bytes regardless of the terminal it happened to run in, or reports
+    stop being diffable between machines.
+    """
+    if out_path:
+        return fallback
+    try:
+        return min(shutil.get_terminal_size((fallback, 24)).columns, MAX_TERMINAL_WIDTH)
+    except (OSError, ValueError):
+        return fallback
 
 
 def _stdout_is_tty(stream=None) -> bool:

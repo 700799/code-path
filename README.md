@@ -63,22 +63,45 @@ or a pull request.
 `-f text` isn't a stripped-down version of the HTML report — it's a full
 display built for a terminal, and it degrades safely wherever it ends up.
 
-**The same call flow, as an ASCII tree.** A CALL FLOW section fans out from
-every entrypoint, the text equivalent of the `+n` badges in the HTML canvas:
+**The same call flow, as a dense ASCII rail.** A CALL FLOW section fans out
+from every entrypoint — the text equivalent of the `+n` badges in the HTML
+canvas — one line per function, with underscore leaders pulling the eye to
+`file:line` and every column landing in the same place so it scans vertically:
 
 ```
-  CALL FLOW
-    create_order  api.py:26
-    |-- _notify_warehouse [http] api.py:43
-    |-- OrderStore.insert [db] store.py:11
-    `-- normalize_email  util.py:4
+  CALL FLOW                              ◆ entry  ▸ route  ! risk  DB HTTP LLM
+
+  ◆ health _______________________ api.py:21              ▸ GET /health
+
+  ◆ create_order _________________ api.py:26              ▸ POST /orders
+    ├─→ _notify_warehouse ________ api.py:43     HTTP     ! tls-disabled
+    ├─→ OrderStore.insert ________ store.py:11   DB
+    └─→ normalize_email __________ util.py:4
+
+  ◆ summarize_order ______________ api.py:34     LLM      ▸ GET /orders/{id}
+    └─→ OrderStore.fetch _________ store.py:16   DB
+```
+
+Behaviour codes (`HTTP`, `LLM`, `DB`, `PROC`, …) say what each function reaches
+out to, `▸` marks what the outside world can call, and `!` flags a risk on the
+line that owns it. Types and behaviours are colour-coded on a terminal, but
+colour is only ever a second channel — every symbol and code reads identically
+in black and white, so nothing is lost in a pipe, a file, or a ticket.
+
+The key is printed automatically in the section header, listing only the
+symbols this particular report actually used. `codepath legend` prints the full
+reference chart:
+
+```bash
+codepath legend            # every symbol, every behaviour code, the colour map
 ```
 
 A node already shown under an earlier entrypoint collapses to a repeat marker
 instead of re-expanding, so overlapping call paths never blow up the output —
-even on a 300,000-line codebase the whole report stays a few hundred lines.
-`--tree-depth N` controls how far it fans out (default 3); `--no-flow` drops
-the section if you just want the metrics dashboard.
+even on a 300,000-line codebase the whole report stays under 200 lines.
+`--tree-depth N` controls how far it fans out (default 3), `--no-flow` drops
+the section, `--no-legend` drops the key, and `--style classic` returns to a
+plain indented tree.
 
 **Genuinely portable by default.** Write it to a file (`-o report.txt`) and it
 auto-degrades to plain 7-bit ASCII with no color — safe to paste into an
@@ -104,6 +127,7 @@ codepath trace create_order --depth 5 -o trace.txt       # one function's flow, 
 | `codepath dead` | the uncalled functions, with confidence and reason |
 | `codepath api` | every outbound call and every inbound route |
 | `codepath trace SYMBOL` | the call tree under one function |
+| `codepath legend` | what every symbol, code, and colour means |
 | `codepath mcp` | run as an MCP server over stdio |
 | `codepath init-skill` | install the Claude Code skill into this repo |
 
