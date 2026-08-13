@@ -1,0 +1,275 @@
+"""Build the single payload that every renderer consumes.
+
+Nodes are index-addressed so edges and finding lists stay small; empty fields are
+dropped entirely, which roughly halves the JSON for a typical repository.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+from typing import Dict, List, Optional
+
+from .analyze import Analysis
+from .graph import COMPLEX_THRESHOLD, LONG_FUNCTION_LOC
+from .model import FuncNode, Project
+
+SCHEMA_VERSION = 1
+DEAD_ORDER = {"certain": 0, "likely": 1, "maybe": 2}
+
+
+def _node_dict(fn: FuncNode, idx: int) -> Dict[str, object]:
+    d: Dict[str, object] = {
+        "i": idx,
+        "id": fn.id,
+        "name": fn.name,
+        "qual": fn.qualname,
+        "module": fn.module,
+        "file": fn.file,
+        "line": fn.line,
+        "kind": fn.kind,
+        "loc": fn.loc,
+        "cx": fn.complexity,
+        "fanin": fn.fan_in,
+        "fanout": fn.fan_out,
+    }
+    if fn.end_line and fn.end_line != fn.line:
+        d["end"] = fn.end_line
+    if fn.cls:
+        d["cls"] = fn.cls
+    if fn.is_async:
+        d["async"] = True
+    if fn.signature:
+        d["sig"] = fn.signature
+    if fn.doc:
+        d["doc"] = fn.doc
+    if fn.depth is not None:
+        d["depth"] = fn.depth
+    if fn.reachable:
+        d["reach"] = True
+    if fn.is_entry:
+        d["entry"] = fn.entry_reason or "entry"
+    if fn.dead:
+        d["dead"] = fn.dead_confidence or "likely"
+    if fn.dead_reason:
+        d["why"] = fn.dead_reason
+    if fn.is_stub:
+        d["stub"] = True
+    if fn.is_test:
+        d["test"] = True
+    if fn.is_override:
+        d["override"] = True
+    if fn.island is not None:
+        d["island"] = fn.island
+    if fn.subtree_size:
+        d["sub"] = fn.subtree_size
+    if fn.decorators:
+        d["dec"] = fn.decorators[:6]
+    if fn.params:
+        d["params"] = fn.params[:12]
+    if fn.effects:
+        d["eff"] = [
+            {
+                k: v
+                for k, v in (
+                    ("k", e.kind),
+                    ("p", e.provider),
+                    ("l", e.label),
+                    ("ln", e.line),
+                    ("t", e.target),
+                    ("d", e.detail),
+                )
+                if v
+            }
+            for e in fn.effects[:40]
+        ]
+    if fn.routes:
+        d["routes"] = [
+            {"f": r.framework, "m": r.method, "p": r.path, "ln": r.line} for r in fn.routes[:10]
+        ]
+    if fn.risks:
+        d["risks"] = [
+            {"c": r.code, "m": r.message, "ln": r.line, "s": r.severity} for r in fn.risks[:10]
+        ]
+    return d
+
+
+def build_payload(analysis: Analysis, top: int = 40) -> Dict[str, object]:
+    p: Project = analysis.project
+    order = sorted(
+        p.functions.values(),
+        key=lambda f: (f.module, f.line, f.qualname),
+    )
+    index: Dict[str, int] = {fn.id: i for i, fn in enumerate(order)}
+    nodes = [_node_dict(fn, i) for i, fn in enumerate(order)]
+
+    edges = []
+    for e in p.edges:
+        si, di = index.get(e.src), index.get(e.dst)
+        if si is None or di is None:
+            continue
+        row: List[object] = [si, di, e.line]
+        if e.confidence < 1.0 or e.kind != "call":
+            row.append(round(e.confidence, 2))
+            row.append(e.kind)
+        edges.append(row)
+
+    modules = []
+    for mid, mod in sorted(p.modules.items()):
+        entry = {
+            "id": mid,
+            "file": mod.file,
+            "loc": mod.loc,
+            "fns": sorted(
+                index[f.id] for f in p.functions.values() if f.module == mid and f.id in index
+            ),
+        }
+        if mod.doc:
+            entry["doc"] = mod.doc
+        if mod.has_main_guard:
+            entry["main"] = True
+        if mod.is_init:
+            entry["init"] = True
+        if mod.is_test:
+            entry["test"] = True
+        if mod.parse_error:
+            entry["error"] = mod.parse_error
+        deps = sorted({i.module for i in mod.imports if i.module in p.modules})
+        if deps:
+            entry["deps"] = deps
+        modules.append(entry)
+
+    def idxs(ids) -> List[int]:
+        return [index[i] for i in ids if i in index]
+
+    dead_nodes = [f for f in order if f.dead]
+    dead_nodes.sort(key=lambda f: (DEAD_ORDER.get(f.dead_confidence or "likely", 3), -f.loc))
+
+    hotspots = sorted(
+        (f for f in order if f.kind != "module"),
+        key=lambda f: (-f.complexity, -f.loc),
+    )[:top]
+
+    risks = []
+    for fn in order:
+        for r in fn.risks:
+            risks.append(
+                {
+                    "n": index[fn.id],
+                    "code": r.code,
+                    "msg": r.message,
+                    "line": r.line,
+                    "sev": r.severity,
+                }
+            )
+    risks.sort(key=lambda r: {"high": 0, "medium": 1, "low": 2}.get(r["sev"], 3))
+
+    payload: Dict[str, object] = {
+        "schema": SCHEMA_VERSION,
+        "meta": {
+            "tool": "codepath",
+            "version": _version(),
+            "generated": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "root": analysis.root,
+            "files": analysis.files_scanned,
+            "duration_ms": analysis.duration_ms,
+            "truncated": p.truncated,
+            "dropped_nodes": p.dropped_nodes,
+            "options": {
+                "profile": analysis.options.profile,
+                "max_nodes": analysis.options.max_nodes,
+                "include_tests": analysis.options.include_tests,
+                "strict": analysis.options.strict,
+                "focus": analysis.options.focus,
+                "only": analysis.options.only,
+                "paths": list(analysis.options.paths),
+            },
+        },
+        "metrics": analysis.metrics,
+        "nodes": nodes,
+        "edges": edges,
+        "modules": modules,
+        "entrypoints": [i for i, fn in enumerate(order) if fn.is_entry],
+        "findings": {
+            "dead": [index[f.id] for f in dead_nodes],
+            "islands": [idxs(c) for c in p.islands][:40],
+            "cycles": [idxs(c) for c in p.cycles][:40],
+            "hotspots": [index[f.id] for f in hotspots],
+            "stubs": [index[f.id] for f in order if f.is_stub and f.kind != "module"][:top],
+            "long": [index[f.id] for f in order if f.loc > LONG_FUNCTION_LOC][:top],
+            "risks": risks[: top * 2],
+            "duplicates": [idxs(g) for g in analysis.duplicates][:30],
+            "orphan_modules": analysis.orphan_modules[:60],
+            "unresolved": sorted(
+                p.external_calls.items(), key=lambda kv: -kv[1]
+            )[: top * 2],
+            "errors": [{"file": f, "error": m} for f, m in p.errors[:40]],
+        },
+        "thresholds": {"complex": COMPLEX_THRESHOLD, "long": LONG_FUNCTION_LOC},
+    }
+    return payload
+
+
+def _version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("code-path")
+    except Exception:
+        from . import __version__
+
+        return __version__
+
+
+# ---------------------------------------------------------------------------
+# small helpers shared by the text renderers
+# ---------------------------------------------------------------------------
+
+
+def node_ref(node: Dict[str, object]) -> str:
+    return f"{node['file']}:{node['line']}"
+
+
+def node_label(node: Dict[str, object]) -> str:
+    qual = str(node.get("qual") or node.get("name"))
+    return f"{node['module']}.{qual}" if node.get("kind") != "module" else str(node["module"])
+
+
+def call_tree(
+    payload: Dict[str, object],
+    root_index: int,
+    max_depth: int = 4,
+    max_nodes: int = 120,
+) -> List[Dict[str, object]]:
+    """Flatten the downstream call tree of one node into printable rows."""
+    adjacency: Dict[int, List[int]] = {}
+    for row in payload["edges"]:  # type: ignore[index]
+        adjacency.setdefault(int(row[0]), []).append(int(row[1]))
+    rows: List[Dict[str, object]] = []
+    seen = set()
+
+    def walk(idx: int, depth: int, prefix_last: List[bool]) -> None:
+        if len(rows) >= max_nodes:
+            return
+        node = payload["nodes"][idx]  # type: ignore[index]
+        rows.append({"node": node, "depth": depth, "last": list(prefix_last), "repeat": idx in seen})
+        if idx in seen or depth >= max_depth:
+            return
+        seen.add(idx)
+        children = sorted(set(adjacency.get(idx, [])))
+        for n, child in enumerate(children):
+            walk(child, depth + 1, prefix_last + [n == len(children) - 1])
+
+    walk(root_index, 0, [])
+    return rows
+
+
+def find_node(payload: Dict[str, object], needle: str) -> Optional[int]:
+    nodes = payload["nodes"]  # type: ignore[index]
+    low = needle.lower()
+    for n in nodes:  # exact first
+        if needle in (n["id"], n.get("qual"), n["name"]):
+            return int(n["i"])
+    for n in nodes:
+        if low in str(n["id"]).lower():
+            return int(n["i"])
+    return None

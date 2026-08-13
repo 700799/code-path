@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>__CSS__</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <h1>codepath</h1>
+    <span class="root" title="__ROOT_FULL__">__ROOT__</span>
+  </div>
+  <div class="chips">__CHIPS__</div>
+  <span class="spacer"></span>
+  <button class="btn" data-cmd="copymd" title="Copy a Markdown summary for pasting into an agent or a PR">Copy summary</button>
+  <button class="iconbtn" data-cmd="theme" title="Toggle light / dark" aria-label="Toggle theme">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <circle cx="12" cy="12" r="4"></circle>
+      <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
+    </svg>
+  </button>
+</div>
+
+<div class="dash">
+  <div class="hero">
+    <div class="label">Reachable from an entrypoint</div>
+    <div class="value" id="heroValue">—</div>
+    <div class="meter"><span id="heroBar" style="width:0"></span></div>
+    <div class="sub" id="heroSub"></div>
+  </div>
+  <div class="tiles" id="tiles"></div>
+</div>
+
+<div class="main" id="main">
+  <aside class="side">
+    <div class="tabs" id="tabs" role="tablist"></div>
+    <div class="search">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted);flex:none">
+        <circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path>
+      </svg>
+      <input id="q" type="search" placeholder="Search  (press /)" aria-label="Search">
+    </div>
+    <div class="list" id="list"></div>
+  </aside>
+
+  <div class="canvas">
+    <div class="toolbar">
+      <div class="seg">
+        <button class="btn" data-cmd="level-function" aria-pressed="true">Functions</button>
+        <button class="btn" data-cmd="level-module" aria-pressed="false">Modules</button>
+      </div>
+      <button class="btn" data-cmd="fit" title="Fit to view (f)">Fit</button>
+      <div class="seg">
+        <button class="btn" data-cmd="zoomout" aria-label="Zoom out">−</button>
+        <button class="btn" data-cmd="zoomin" aria-label="Zoom in">+</button>
+      </div>
+      <button class="btn" data-cmd="expandall" title="Fan out every node currently on screen">Fan out all</button>
+      <button class="btn" data-cmd="collapseall">Collapse</button>
+      <button class="btn" data-cmd="showdead" title="Drop the uncalled functions onto the canvas">Add uncalled</button>
+      <button class="btn" data-cmd="weak" aria-pressed="true" title="Show call edges we are less than certain about">Uncertain edges</button>
+      <button class="btn" data-cmd="reset">Reset</button>
+    </div>
+
+    <svg id="graph" role="img" aria-label="Call flow graph">
+      <g id="gRoot">
+        <g id="gEdges"></g>
+        <g id="gNodes"></g>
+      </g>
+    </svg>
+
+    <div class="hint" id="hint"></div>
+    <div class="legend">
+      <span><i class="entry"></i>entrypoint</span>
+      <span><i class="eff"></i>calls out</span>
+      <span><i class="stub"></i>stub</span>
+      <span><i class="dead"></i>uncalled</span>
+    </div>
+    <div class="tipbox" id="tip"></div>
+  </div>
+
+  <aside class="detail" id="detail"></aside>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>window.__CODEPATH__ = __DATA__;</script>
+<script>__JS__</script>
+</body>
+</html>

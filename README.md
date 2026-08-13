@@ -1,1 +1,187 @@
-# code-path
+# codepath
+
+**See what your code actually does.** `codepath` reads a Python project and
+produces a call-flow map, an inventory of every external service it talks to, and
+a list of the functions nothing calls — as an interactive HTML report, as
+Markdown sized for an agent's context window, or as JSON.
+
+It exists for a specific situation: an agent wrote a lot of code, it appears to
+work, and nobody has read all of it. The questions that matter then are *what
+runs*, *what does it reach out to*, and *what is just sitting there* — and those
+are exactly the questions a directory listing cannot answer.
+
+![The codepath report](https://raw.githubusercontent.com/700799/code-path/main/docs/report-dark.png)
+
+## Install
+
+```bash
+pip install code-path
+```
+
+or run it without installing:
+
+```bash
+uvx --from code-path codepath
+```
+
+Pure standard library — no dependencies, Python 3.9+.
+
+## Start here
+
+```bash
+codepath --open                  # scan . and open the report in a browser
+codepath src -f text             # terminal summary instead
+codepath brief --budget 2500     # Markdown digest for pasting into an agent
+```
+
+## The report
+
+The HTML report is one self-contained file — no build step, no CDN, works from
+`file://` and inside a sandboxed viewer.
+
+**A dashboard across the top.** One hero number (what fraction of your functions
+anything actually reaches) and eight tiles: functions, uncalled, dead clusters,
+external calls, routes exposed, risk flags, call cycles, max complexity. Every
+tile is a filter — click it to jump to the matching list.
+
+**A graph that starts small and grows.** This is the part that makes large
+codebases workable. The canvas opens with just the entrypoints; every node shows
+a `+n` badge counting what is hidden beneath it, and clicking fans out one level.
+Nothing renders until you ask for it, so the payload can describe tens of
+thousands of functions while the DOM holds a few hundred. Switch to **module
+level** for a whole-system view, then drill back down.
+
+**A detail panel that explains.** Select any function to get its signature,
+docstring, complexity, callers, callees, and the external calls it makes.
+Press **Explain flow** and you get a Markdown walkthrough of everything
+downstream — the steps, the services each one touches, file and line for each —
+with a Copy button. That output is written to be pasted straight into an agent
+or a pull request.
+
+## Commands
+
+| Command | What you get |
+|---|---|
+| `codepath scan` | the full report — `-f html\|json\|md\|text\|mermaid\|dot` |
+| `codepath brief` | Markdown digest, budgeted with `--budget TOKENS` |
+| `codepath dead` | the uncalled functions, with confidence and reason |
+| `codepath api` | every outbound call and every inbound route |
+| `codepath trace SYMBOL` | the call tree under one function |
+| `codepath mcp` | run as an MCP server over stdio |
+| `codepath init-skill` | install the Claude Code skill into this repo |
+
+## Keeping it small
+
+Real projects are large, so every stage can be told to do less:
+
+```bash
+codepath --profile quick               # ~600 nodes, no name-based guessing
+codepath --focus process_payment       # only that function's neighbourhood
+codepath --focus process_payment --hops 2
+codepath --only dead                   # just the uncalled code and its callers
+codepath --only effects                # just the code that touches the outside
+codepath --max-nodes 300               # hard cap, keeps the most informative nodes
+codepath --include 'src/**' --exclude-dir vendor --tests
+codepath --jobs 8                      # parse in parallel
+```
+
+Profiles are presets over those knobs: `quick` (fast, conservative),
+`standard` (default), `deep` (everything, including tests). When the graph is
+capped, the report says so and reports how many nodes were dropped — it never
+silently truncates.
+
+## What it finds
+
+**Uncalled functions, with a confidence level you can act on.** This is the
+headline, and the reason it is trustworthy is that it says *why*:
+
+- `certain` — private (leading underscore) and never called. Safe to treat as dead.
+- `likely` — no caller in this project. Check for dynamic dispatch first.
+- `maybe` — public API of a public class or package. An importer outside the repo may use it.
+
+Anything a framework invokes is **excluded** rather than reported at low
+confidence: routes, CLI commands, Celery tasks, dunder methods, abstract methods,
+`__all__` exports, base-class overrides, and method families dispatched by name
+(a class with several `visit_*` or `handle_*` methods is calling them through
+`getattr`, and codepath knows that). What is left is worth reading.
+
+**Dead clusters.** A group of uncalled functions that only call each other is
+usually a whole feature that was built and then orphaned — the single most useful
+thing to find in agent-generated code.
+
+**External calls**, resolved through imports and variable types, so
+`client = OpenAI()` followed by `client.chat.completions.create(...)` is
+recognised as an LLM call. Covers HTTP clients, model providers, databases and
+vector stores, cloud SDKs, queues, subprocesses, and filesystem writes — with the
+literal URL where one is in the source.
+
+**Inbound surface.** FastAPI/Flask/Starlette routes, Click/Typer commands, Celery
+tasks, Lambda handlers — the ways the outside world gets in.
+
+**Risk flags.** `shell=True`, `verify=False`, `eval`, `exec`, `pickle.loads`,
+`yaml.load` without a safe loader, and similar, each with a file and line.
+
+**Structure.** Call cycles, complexity hotspots, over-long functions, stub bodies,
+probable duplicate helpers, and modules nothing imports.
+
+## For agents
+
+Install the skill so Claude Code knows when and how to reach for this:
+
+```bash
+codepath init-skill
+```
+
+Or wire it up as an MCP server:
+
+```bash
+claude mcp add codepath -- codepath mcp
+```
+
+That exposes `codepath_overview`, `codepath_dead_code`, `codepath_trace`,
+`codepath_api_calls`, `codepath_find`, and `codepath_report`. The MCP server
+speaks JSON-RPC over stdio directly, so it needs no extra packages.
+
+## From Python
+
+```python
+from codepath import scan_project
+
+report = scan_project(["src"], profile="quick")
+print(report["metrics"]["dead"], "uncalled functions")
+
+for i in report["findings"]["dead"]:
+    fn = report["nodes"][i]
+    print(fn["dead"], f'{fn["module"]}.{fn["qual"]}', f'{fn["file"]}:{fn["line"]}', fn["why"])
+```
+
+The payload is plain JSON — nodes, index-addressed edges, modules, metrics, and
+findings. It is the same structure the HTML report consumes.
+
+## In CI
+
+```bash
+codepath dead --confidence certain --fail-on-dead 0
+codepath scan --fail-on-risk high -f text
+```
+
+## What it cannot see
+
+This is static analysis of a dynamic language, and the honest limits are:
+
+- Calls through `getattr`, plugin registries, and string dispatch are invisible.
+  The method-family heuristic covers the common convention; the rest will show up
+  as false positives in the dead list.
+- Some edges are inferred from a unique matching name across the project. Those
+  carry a confidence below 1.0, render as dashed lines, and disappear entirely
+  under `--strict`.
+- Reachability starts from detected entrypoints *and* from every
+  framework-invoked function. Pass `--entry NAME` when you know one it missed.
+- Only Python is analyzed.
+
+Where the tool is unsure it says so, in the confidence column and in the reason
+text. Please do not delete a function on a `likely` alone.
+
+## License
+
+MIT
