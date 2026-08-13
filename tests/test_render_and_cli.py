@@ -56,6 +56,32 @@ def test_text_render(payload):
     assert "\033[" not in out, "color must be off when asked"
 
 
+def test_text_render_has_call_flow_by_default(payload):
+    out = text_render.render(payload, color=False, charset="ascii")
+    assert "CALL FLOW" in out
+    # create_order calls OrderStore.insert; the flow section should show the chain
+    assert "create_order" in out
+    assert "OrderStore.insert" in out
+
+
+def test_text_render_no_flow_omits_section(payload):
+    out = text_render.render(payload, color=False, show_flow=False)
+    assert "CALL FLOW" not in out
+
+
+def test_text_render_ascii_charset_is_pure_7bit(payload):
+    out = text_render.render(payload, color=False, charset="ascii")
+    assert all(ord(ch) < 128 for ch in out), "ascii charset must not emit any non-ASCII glyph"
+    # and it should still have used the ascii tree-branch convention somewhere
+    assert "|--" in out or "`--" in out
+
+
+def test_text_render_unicode_charset_uses_box_drawing(payload):
+    out = text_render.render(payload, color=False, charset="unicode")
+    assert "└─" in out or "├─" in out
+    assert "█" in out or "░" in out  # the bar glyphs
+
+
 def test_markdown_render(payload):
     out = md_render.render(payload)
     assert out.startswith("# Code map:")
@@ -103,6 +129,37 @@ def test_tree_render(payload):
     assert "└─" in out or "├─" in out
 
 
+def test_tree_render_ascii_charset(payload):
+    idx = find_node(payload, "create_order")
+    out = text_render.render_tree(payload, idx, charset="ascii")
+    assert all(ord(ch) < 128 for ch in out)
+    assert "|--" in out or "`--" in out
+
+
+def test_call_forest_dedups_across_roots(payload):
+    from codepath.report import call_forest
+
+    create_order = find_node(payload, "create_order")
+    insert = find_node(payload, "OrderStore.insert")
+    # a synthetic second root that is itself a descendant of create_order's tree
+    forest = call_forest(payload, [create_order, insert], max_depth=3)
+    assert len(forest) == 2
+    _, second_rows = forest[1]
+    # OrderStore.insert was already fully expanded under create_order's tree,
+    # so its own tree should collapse to a single repeat=True row
+    assert len(second_rows) == 1
+    assert second_rows[0]["repeat"] is True
+
+
+def test_call_forest_respects_total_budget(payload):
+    from codepath.report import call_forest
+
+    entries = [n["i"] for n in payload["nodes"] if n.get("entry")]
+    forest = call_forest(payload, entries, max_total=3)
+    total = sum(len(rows) for _, rows in forest)
+    assert total <= 3
+
+
 # ----------------------------------------------------------------------- CLI
 
 
@@ -122,6 +179,44 @@ def test_cli_writes_html(tmp_path, capsys):
 def test_cli_defaults_to_scan(tmp_path, capsys):
     assert main([str(FIXTURE), "-f", "text"]) == 0
     assert "KEY METRICS" in capsys.readouterr().out
+
+
+def test_cli_text_file_defaults_to_pure_ascii(tmp_path, capsys):
+    target = tmp_path / "r.txt"
+    assert main(["scan", str(FIXTURE), "-f", "text", "-o", str(target), "-q"]) == 0
+    content = target.read_text()
+    assert all(ord(ch) < 128 for ch in content), "a saved report must be portable by default"
+    assert "\033[" not in content, "a saved report must not carry ANSI color by default"
+
+
+def test_cli_text_file_charset_override(tmp_path, capsys):
+    target = tmp_path / "r.txt"
+    assert main(["scan", str(FIXTURE), "-f", "text", "-o", str(target), "-q",
+                 "--charset", "unicode"]) == 0
+    content = target.read_text()
+    assert any(ord(ch) > 127 for ch in content), "--charset unicode should override the file default"
+
+
+def test_cli_color_never(capsys):
+    assert main(["scan", str(FIXTURE), "-f", "text", "--color", "never"]) == 0
+    assert "\033[" not in capsys.readouterr().out
+
+
+def test_cli_color_always(capsys):
+    assert main(["scan", str(FIXTURE), "-f", "text", "--color", "always"]) == 0
+    assert "\033[" in capsys.readouterr().out
+
+
+def test_cli_no_flow(capsys):
+    assert main(["scan", str(FIXTURE), "-f", "text", "--no-flow"]) == 0
+    assert "CALL FLOW" not in capsys.readouterr().out
+
+
+def test_cli_trace_file_defaults_to_pure_ascii(tmp_path):
+    target = tmp_path / "t.txt"
+    assert main(["trace", "create_order", str(FIXTURE), "-o", str(target)]) == 0
+    content = target.read_text()
+    assert all(ord(ch) < 128 for ch in content)
 
 
 def test_cli_dead(capsys):
@@ -231,3 +326,81 @@ def test_mcp_bad_path_does_not_raise():
         "params": {"name": "codepath_find", "arguments": {"path": "/nope", "symbol": "x"}},
     })
     assert reply["result"]["content"][0]["text"]
+
+
+# ------------------------------------------------------------------- display
+
+
+class _FakeStream:
+    """A stand-in for sys.stdout that can claim to be a tty with any encoding —
+    lets the destination-detection logic be tested without a real terminal."""
+
+    def __init__(self, isatty: bool, encoding: str):
+        self._isatty = isatty
+        self.encoding = encoding
+
+    def isatty(self):
+        return self._isatty
+
+
+def test_charset_auto_prefers_unicode_on_a_utf8_tty():
+    from codepath.render.display import detect_charset
+
+    stream = _FakeStream(isatty=True, encoding="utf-8")
+    assert detect_charset(None, out_path=None, stream=stream) == "unicode"
+
+
+def test_charset_auto_falls_back_on_a_non_utf8_tty():
+    from codepath.render.display import detect_charset
+
+    stream = _FakeStream(isatty=True, encoding="ascii")
+    assert detect_charset(None, out_path=None, stream=stream) == "ascii"
+
+
+def test_charset_auto_falls_back_when_not_a_tty():
+    from codepath.render.display import detect_charset
+
+    stream = _FakeStream(isatty=False, encoding="utf-8")
+    assert detect_charset(None, out_path=None, stream=stream) == "ascii"
+
+
+def test_charset_auto_is_ascii_for_a_file_regardless_of_terminal():
+    from codepath.render.display import detect_charset
+
+    stream = _FakeStream(isatty=True, encoding="utf-8")
+    assert detect_charset(None, out_path="report.txt", stream=stream) == "ascii"
+
+
+def test_charset_explicit_always_wins():
+    from codepath.render.display import detect_charset
+
+    stream = _FakeStream(isatty=True, encoding="utf-8")
+    assert detect_charset("ascii", out_path=None, stream=stream) == "ascii"
+    assert detect_charset("unicode", out_path="report.txt", stream=stream) == "unicode"
+
+
+def test_color_auto_is_off_for_a_file():
+    from codepath.render.display import detect_color
+
+    stream = _FakeStream(isatty=True, encoding="utf-8")
+    assert detect_color(None, out_path="report.txt", stream=stream) is False
+
+
+def test_color_explicit_always_wins():
+    from codepath.render.display import detect_color
+
+    stream = _FakeStream(isatty=False, encoding="utf-8")
+    assert detect_color(True, out_path=None, stream=stream) is True
+    assert detect_color(False, out_path=None, stream=stream) is False
+
+
+def test_resolve_display_maps_cli_choices(monkeypatch):
+    from codepath.render.display import resolve_display
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    stream = _FakeStream(isatty=False, encoding="utf-8")
+    color, charset = resolve_display("always", "unicode", out_path="report.txt", stream=stream)
+    assert (color, charset) == (True, "unicode")
+    color, charset = resolve_display("auto", "auto", out_path="report.txt", stream=stream)
+    assert (color, charset) == (False, "ascii")

@@ -7,7 +7,7 @@ dropped entirely, which roughly halves the JSON for a typical repository.
 from __future__ import annotations
 
 import datetime as _dt
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 from .analyze import Analysis
 from .graph import COMPLEX_THRESHOLD, LONG_FUNCTION_LOC
@@ -239,13 +239,20 @@ def call_tree(
     root_index: int,
     max_depth: int = 4,
     max_nodes: int = 120,
+    seen: Optional[Set[int]] = None,
 ) -> List[Dict[str, object]]:
-    """Flatten the downstream call tree of one node into printable rows."""
+    """Flatten the downstream call tree of one node into printable rows.
+
+    ``seen`` can be passed in and shared across multiple calls (see
+    :func:`call_forest`) so a node already shown under an earlier root
+    collapses to a single "repeat" row instead of re-expanding — the same
+    dedup the HTML report's fan-out canvas relies on.
+    """
     adjacency: Dict[int, List[int]] = {}
     for row in payload["edges"]:  # type: ignore[index]
         adjacency.setdefault(int(row[0]), []).append(int(row[1]))
     rows: List[Dict[str, object]] = []
-    seen = set()
+    seen = set() if seen is None else seen
 
     def walk(idx: int, depth: int, prefix_last: List[bool]) -> None:
         if len(rows) >= max_nodes:
@@ -261,6 +268,32 @@ def call_tree(
 
     walk(root_index, 0, [])
     return rows
+
+
+def call_forest(
+    payload: Dict[str, object],
+    root_indices: List[int],
+    max_depth: int = 3,
+    max_nodes_per_root: int = 40,
+    max_total: int = 250,
+) -> List[Tuple[int, List[Dict[str, object]]]]:
+    """One call_tree() per root, sharing a "seen" set so overlap collapses.
+
+    A node reachable from two entrypoints only fully expands once — it shows
+    up as a "repeat" row everywhere else. A shrinking total-node budget keeps
+    a repository with many entrypoints from producing an unbounded printout.
+    """
+    seen: Set[int] = set()
+    forest: List[Tuple[int, List[Dict[str, object]]]] = []
+    budget = max_total
+    for root in root_indices:
+        if budget <= 0:
+            break
+        cap = min(max_nodes_per_root, budget)
+        rows = call_tree(payload, root, max_depth=max_depth, max_nodes=cap, seen=seen)
+        forest.append((root, rows))
+        budget -= len(rows)
+    return forest
 
 
 def find_node(payload: Dict[str, object], needle: str) -> Optional[int]:

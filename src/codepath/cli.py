@@ -98,6 +98,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_scan.add_argument("--title", help="title for the HTML report")
     sp_scan.add_argument("--direction", choices=("LR", "TD"), default="LR",
                          help="mermaid/dot layout direction")
+    txt = sp_scan.add_argument_group("text format (-f text)")
+    txt.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                     help="ANSI color (default: auto — on for an interactive terminal)")
+    txt.add_argument("--charset", choices=("auto", "unicode", "ascii"), default="auto",
+                     help="glyph set (default: auto — plain ASCII when writing to a file "
+                     "or a non-UTF-8 terminal, Unicode box-drawing otherwise)")
+    txt.add_argument("--tree-depth", type=int, default=3, metavar="N",
+                     help="how many hops the CALL FLOW section fans out (default: 3)")
+    txt.add_argument("--no-flow", action="store_true",
+                     help="omit the CALL FLOW section, just the metrics dashboard")
 
     sp_brief = sub.add_parser("brief", help="markdown digest sized for an agent's context")
     common(sp_brief, with_format=False)
@@ -124,6 +134,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_trace.add_argument("--depth", type=int, default=4, help="tree depth (default: 4)")
     sp_trace.add_argument("--format", "-f", default="text", choices=("text", "md", "mermaid", "json"))
     sp_trace.add_argument("--out", "-o", metavar="PATH")
+    sp_trace.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                          help="ANSI color (default: auto)")
+    sp_trace.add_argument("--charset", choices=("auto", "unicode", "ascii"), default="auto",
+                          help="glyph set (default: auto — ASCII when writing to a file)")
 
     sub.add_parser("mcp", help="run as an MCP server over stdio")
 
@@ -220,7 +234,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
     elif fmt == "dot":
         text = dot_render.render(payload, rankdir=args.direction)
     else:
-        text = text_render.render(payload)
+        from .render.display import resolve_display
+
+        color, charset = resolve_display(args.color, args.charset, out)
+        text = text_render.render(
+            payload, color=color, charset=charset,
+            show_flow=not args.no_flow, tree_depth=args.tree_depth,
+        )
 
     _emit(text, out, open_browser=args.open_browser, quiet=args.quiet)
     if fmt != "text" and not args.quiet and out:
@@ -375,7 +395,12 @@ def cmd_trace(args: argparse.Namespace) -> int:
             indent=2, default=str,
         )
     else:
-        text = text_render.render_tree(payload, idx, max_depth=args.depth)
+        from .render.display import resolve_display
+
+        color, charset = resolve_display(args.color, args.charset, args.out)
+        text = text_render.render_tree(
+            payload, idx, max_depth=args.depth, color=color, charset=charset,
+        )
     _emit(text, args.out)
     return 0
 

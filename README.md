@@ -30,7 +30,7 @@ Pure standard library — no dependencies, Python 3.9+.
 
 ```bash
 codepath --open                  # scan . and open the report in a browser
-codepath src -f text             # terminal summary instead
+codepath src -f text             # dashboard + call flow, on screen or -o file.txt
 codepath brief --budget 2500     # Markdown digest for pasting into an agent
 ```
 
@@ -57,6 +57,43 @@ Press **Explain flow** and you get a Markdown walkthrough of everything
 downstream — the steps, the services each one touches, file and line for each —
 with a Copy button. That output is written to be pasted straight into an agent
 or a pull request.
+
+## The terminal report
+
+`-f text` isn't a stripped-down version of the HTML report — it's a full
+display built for a terminal, and it degrades safely wherever it ends up.
+
+**The same call flow, as an ASCII tree.** A CALL FLOW section fans out from
+every entrypoint, the text equivalent of the `+n` badges in the HTML canvas:
+
+```
+  CALL FLOW
+    create_order  api.py:26
+    |-- _notify_warehouse [http] api.py:43
+    |-- OrderStore.insert [db] store.py:11
+    `-- normalize_email  util.py:4
+```
+
+A node already shown under an earlier entrypoint collapses to a repeat marker
+instead of re-expanding, so overlapping call paths never blow up the output —
+even on a 300,000-line codebase the whole report stays a few hundred lines.
+`--tree-depth N` controls how far it fans out (default 3); `--no-flow` drops
+the section if you just want the metrics dashboard.
+
+**Genuinely portable by default.** Write it to a file (`-o report.txt`) and it
+auto-degrades to plain 7-bit ASCII with no color — safe to paste into an
+email, a ticket, or a PR description without anyone needing a particular
+terminal, font, or program. An interactive, Unicode-capable terminal gets the
+nicer look (box-drawing, color) automatically. Override either direction with
+`--charset unicode|ascii` and `--color always|never` when the auto-detection
+guesses wrong:
+
+```bash
+codepath scan -f text                                  # dashboard + call flow on screen
+codepath scan -f text -o report.txt                     # same thing, guaranteed portable
+codepath scan -f text -o notes.txt --charset unicode     # keep the pretty look in a file
+codepath trace create_order --depth 5 -o trace.txt       # one function's flow, to a file
+```
 
 ## Commands
 
@@ -177,7 +214,10 @@ This is static analysis of a dynamic language, and the honest limits are:
   under `--strict`.
 - Reachability starts from detected entrypoints *and* from every
   framework-invoked function. Pass `--entry NAME` when you know one it missed.
-- Only Python is analyzed.
+- Only Python is analyzed today. The analyzer is built behind a
+  `LanguageProvider` interface (`src/codepath/providers/`) so a second
+  language is an additive implementation, not a rewrite — but no second one
+  ships yet.
 
 Where the tool is unsure it says so, in the confidence column and in the reason
 text. Please do not delete a function on a `likely` alone.

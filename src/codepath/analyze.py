@@ -13,10 +13,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
+from . import providers
 from .discovery import DiscoveryOptions, discover
 from .graph import analyze_graph, duplicate_candidates, orphan_modules
 from .model import FileResult, Project
-from .parse import analyze_file
 from .resolve import build_project
 
 PROFILES = {
@@ -83,18 +83,32 @@ def _auto_jobs(n_files: int, requested: int) -> int:
     return max(1, min(8, cpu - 1))
 
 
+def _dispatch(task) -> FileResult:
+    """Route one file to its language provider by name.
+
+    Must stay a plain top-level function — ``ProcessPoolExecutor.map`` pickles
+    it by reference, and a bound method or closure over a provider instance
+    would not survive that. The provider registry itself needs no cross-process
+    state: each worker re-imports :mod:`codepath.providers`, which re-runs its
+    own registration at import time.
+    """
+    path, rel_path, module_name, provider_name = task
+    provider = providers.get_provider_by_name(provider_name)
+    return provider.parse_file(path, rel_path, module_name)
+
+
 def _parse_all(tasks, jobs: int) -> List[FileResult]:
     if jobs <= 1:
-        return [analyze_file(t) for t in tasks]
+        return [_dispatch(t) for t in tasks]
     try:
         from concurrent.futures import ProcessPoolExecutor
 
         chunk = max(1, len(tasks) // (jobs * 4) or 1)
         with ProcessPoolExecutor(max_workers=jobs) as pool:
-            return list(pool.map(analyze_file, tasks, chunksize=chunk))
+            return list(pool.map(_dispatch, tasks, chunksize=chunk))
     except Exception:
         # sandboxes, spawn-only platforms, frozen apps: just do it here
-        return [analyze_file(t) for t in tasks]
+        return [_dispatch(t) for t in tasks]
 
 
 def scan(options: ScanOptions) -> Analysis:
@@ -119,7 +133,10 @@ def scan(options: ScanOptions) -> Analysis:
             rel = str(path.relative_to(root))
         except ValueError:
             rel = str(path)
-        tasks.append((str(path), rel.replace(os.sep, "/"), module_name))
+        provider = providers.get_provider(path.suffix)
+        if provider is None:
+            continue  # discovery only yields extensions the registry claims
+        tasks.append((str(path), rel.replace(os.sep, "/"), module_name, provider.name))
 
     jobs = _auto_jobs(len(tasks), opts.jobs)
     results = _parse_all(tasks, jobs)

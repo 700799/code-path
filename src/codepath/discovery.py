@@ -1,4 +1,10 @@
-"""Find the Python files worth analyzing and name their modules."""
+"""Find the source files worth analyzing and name their modules.
+
+Which files count as "source" is decided by the language-provider registry
+(:mod:`codepath.providers`), not a hardcoded suffix here — today that means
+``.py``/``.pyi`` because Python is the only registered provider, but nothing
+in this module assumes that.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +13,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
+
+from . import providers
 
 DEFAULT_EXCLUDE_DIRS = {
     ".git", ".hg", ".svn", ".tox", ".nox", ".venv", "venv", "env", "node_modules",
@@ -84,6 +92,7 @@ def discover(targets: Iterable[str], opts: Optional[DiscoveryOptions] = None) ->
     excl_dirs = set(DEFAULT_EXCLUDE_DIRS) | {d.strip("/") for d in opts.exclude_dirs}
     excl_globs = tuple(DEFAULT_EXCLUDE_GLOBS) + tuple(opts.exclude)
     inc_globs = tuple(opts.include)
+    source_extensions = providers.all_extensions()
     out = Discovered()
     seen = set()
 
@@ -94,13 +103,13 @@ def discover(targets: Iterable[str], opts: Optional[DiscoveryOptions] = None) ->
             candidates = [tpath]
         else:
             root = tpath
-            candidates = _walk(tpath, excl_dirs, opts.follow_symlinks)
+            candidates = _walk(tpath, excl_dirs, opts.follow_symlinks, source_extensions)
         out.roots.append(root)
 
         for path in candidates:
             if path in seen:
                 continue
-            if path.suffix not in (".py", ".pyi"):
+            if path.suffix not in source_extensions:
                 continue
             try:
                 rel = str(path.relative_to(root))
@@ -138,13 +147,14 @@ def discover(targets: Iterable[str], opts: Optional[DiscoveryOptions] = None) ->
     return out
 
 
-def _walk(root: Path, excl_dirs, follow_symlinks: bool) -> List[Path]:
+def _walk(root: Path, excl_dirs, follow_symlinks: bool, source_extensions) -> List[Path]:
     found: List[Path] = []
+    suffixes = tuple(source_extensions)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_symlinks):
         dirnames[:] = [
             d for d in dirnames if d not in excl_dirs and not d.startswith(".")
         ]
         for fn in filenames:
-            if fn.endswith((".py", ".pyi")):
+            if fn.endswith(suffixes):
                 found.append(Path(dirpath) / fn)
     return found
