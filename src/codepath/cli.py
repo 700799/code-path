@@ -20,7 +20,7 @@ from .render.display import STYLES
 from .report import build_payload, find_node
 
 COMMANDS = ("scan", "brief", "dead", "api", "trace", "seq", "legend", "mcp",
-            "init-skill", "version")
+            "init", "init-skill", "version")
 
 EPILOG = """\
 examples:
@@ -32,6 +32,8 @@ examples:
   codepath trace main --depth 5         print the call tree under main()
   codepath seq                          what each entrypoint does, in order
   codepath legend                       what every symbol and colour means
+  codepath init                         propose a codepath.toml from a real scan
+  codepath https://github.com/org/repo  clone, scan, report, clean up
   codepath scan -f mermaid -o flow.mmd  diagram for a PR description
 """
 
@@ -48,8 +50,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
 
     def common(sp: argparse.ArgumentParser, with_format: bool = True) -> None:
-        sp.add_argument("paths", nargs="*", default=["."], help="files or directories (default: .)")
+        sp.add_argument("paths", nargs="*", default=["."],
+                        help="paths, a repository URL, or an archive (default: .)")
         scope = sp.add_argument_group("scope")
+        scope.add_argument("--since", metavar="REF",
+                           help="only report findings in files changed against this git "
+                           "ref; the whole project is still analysed, so the call graph "
+                           "stays correct")
+        scope.add_argument("--no-vcs-ignore", action="store_true",
+                           help="scan files the repository's .gitignore excludes")
+        scope.add_argument("--keep", action="store_true",
+                           help="keep a cloned or unpacked source instead of deleting it")
         scope.add_argument("--include", action="append", default=[], metavar="GLOB",
                            help="only files matching this glob (repeatable)")
         scope.add_argument("--exclude", action="append", default=[], metavar="GLOB",
@@ -174,6 +185,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="run as an MCP server over stdio")
 
+    sp_init = sub.add_parser(
+        "init", help="scan the project and propose a codepath.toml from what it finds")
+    sp_init.add_argument("paths", nargs="*", default=["."])
+    sp_init.add_argument("--out", "-o", metavar="PATH", default="codepath.toml")
+    sp_init.add_argument("--dry-run", action="store_true", help="print instead of writing")
+    sp_init.add_argument("--force", action="store_true", help="overwrite an existing file")
+    sp_init.add_argument("--profile", choices=sorted(PROFILES), default="standard")
+
     sp_skill = sub.add_parser("init-skill", help="install a Claude Code skill for this tool")
     sp_skill.add_argument("directory", nargs="?", default=".", help="project root (default: .)")
 
@@ -197,6 +216,9 @@ def _options(args: argparse.Namespace) -> ScanOptions:
         focus=getattr(args, "focus", None),
         depth=getattr(args, "hops", None),
         only=getattr(args, "only", None),
+        keep_checkout=bool(getattr(args, "keep", False)),
+        vcs_ignore=not bool(getattr(args, "no_vcs_ignore", False)),
+        since=getattr(args, "since", None),
     )
 
 
@@ -522,6 +544,33 @@ def cmd_mcp(_args: argparse.Namespace) -> int:
     return serve()
 
 
+def cmd_init(args: argparse.Namespace) -> int:
+    from .config import propose
+
+    target = Path(args.out)
+    if target.exists() and not (args.force or args.dry_run):
+        print(f"codepath: {target} already exists (use --force to replace it)",
+              file=sys.stderr)
+        return 1
+
+    payload = build_payload(scan(_options(args)))
+    root = Path(payload["meta"]["root"])
+    text = propose(payload, root)
+
+    if args.dry_run:
+        sys.stdout.write(text)
+        return 0
+    target.write_text(text, encoding="utf-8")
+    metrics = payload["metrics"]
+    print(f"wrote {target.resolve()}")
+    print(
+        f"  {metrics['files']} files · {metrics['functions']} functions · "
+        f"{metrics['entrypoints']} entrypoints · baseline fail_on_dead = {metrics['dead']}",
+        file=sys.stderr,
+    )
+    return 0
+
+
 SKILL_TARGET = Path(".claude") / "skills" / "codepath" / "SKILL.md"
 
 
@@ -543,6 +592,7 @@ DISPATCH = {
     "trace": cmd_trace,
     "seq": cmd_seq,
     "legend": cmd_legend,
+    "init": cmd_init,
     "mcp": cmd_mcp,
     "init-skill": cmd_init_skill,
 }
@@ -565,6 +615,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "version":
         print(__version__)
         return 0
+
+    # a config file fills in what the command line did not say; `init` writes
+    # one, so it deliberately runs without reading one
+    if args.command != "init":
+        try:
+            from .config import explicit_options, load, merge
+
+            settings = load()
+            if settings:
+                merge(settings, args, explicit_options(argv))
+        except Exception as exc:  # a broken config must not break the scan
+            print(f"codepath: ignoring config ({exc})", file=sys.stderr)
+
     try:
         return DISPATCH[args.command](args)
     except KeyboardInterrupt:

@@ -452,7 +452,12 @@ class FileAnalyzer:
         stores = self._stores.setdefault(owner.id, set())
         for stmt in stmts:
             for node in _walk_shallow_stmt(stmt):
-                if isinstance(node, ast.Name):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    # `try: import x except ImportError:` and function-local
+                    # imports are ordinary Python; without this their names
+                    # never resolve and everything they reach looks dead
+                    self._imports(node)
+                elif isinstance(node, ast.Name):
                     if isinstance(node.ctx, ast.Load):
                         loads.setdefault(node.id, node.lineno)
                     else:

@@ -34,6 +34,20 @@ codepath src -f text             # dashboard + call flow, on screen or -o file.t
 codepath brief --budget 2500     # Markdown digest for pasting into an agent
 ```
 
+Point it at a path, a repository URL, or an archive — all three work the same way:
+
+```bash
+codepath https://github.com/org/repo -f text   # clone, scan, report, clean up
+codepath org/repo@v2.1 --open                  # GitHub shorthand, at a tag
+codepath ./dist/project.tar.gz -f text         # a release archive
+```
+
+A remote source is shallow-cloned to a temporary directory and removed
+afterwards (`--keep` retains it). **Nothing fetched is ever imported or
+executed** — codepath reads file text and runs `ast.parse` over it, which is
+the whole analysis. That is what makes it reasonable to point at a repository
+nobody has read yet. See [SECURITY.md](SECURITY.md).
+
 ## The report
 
 The HTML report is one self-contained file — no build step, no CDN, works from
@@ -172,6 +186,7 @@ appears once — the output says so rather than implying otherwise.
 | `codepath trace SYMBOL` | the call tree under one function |
 | `codepath seq [SYMBOL]` | what happens in order, as a sequence table |
 | `codepath legend` | what every symbol, code, and colour means |
+| `codepath init` | propose a `codepath.toml` from a real scan |
 | `codepath mcp` | run as an MCP server over stdio |
 | `codepath init-skill` | install the Claude Code skill into this repo |
 
@@ -194,6 +209,41 @@ Profiles are presets over those knobs: `quick` (fast, conservative),
 `standard` (default), `deep` (everything, including tests). When the graph is
 capped, the report says so and reports how many nodes were dropped — it never
 silently truncates.
+
+**The repository's own conventions are honoured.** Files your `.gitignore`
+excludes are not scanned, so generated protobuf modules and vendored code do
+not turn up as dead-code findings nobody should act on. That comes from asking
+git (`git ls-files --cached --others --exclude-standard`) rather than
+reimplementing gitignore semantics, so `.git/info/exclude` and global excludes
+work too. `--no-vcs-ignore` scans everything.
+
+**Reviewing a branch?** `--since main` narrows the report to files that
+changed:
+
+```bash
+codepath --since main -f text        # findings in this branch's changes only
+```
+
+The *whole project* is still analysed. Parsing only the changed files would
+leave every call into unchanged code unresolved and report the codebase as
+almost entirely dead — so `--since` filters what is reported, never what is
+examined, and the metrics carry both counts.
+
+## Configuration
+
+Settings live in `[tool.codepath]` in `pyproject.toml`, or in a
+`codepath.toml`. Command-line flags always win, so CI and local runs can share
+a baseline without fighting over it.
+
+`codepath init` writes that file *from a real scan* rather than as a blank
+template — the entrypoints it actually detected, and a `fail_on_dead` baseline
+set to the project's current count, so a CI gate can be adopted today and
+tightened later instead of demanding the backlog be cleared first:
+
+```bash
+codepath init --dry-run     # see what it proposes
+codepath init               # write codepath.toml
+```
 
 ## What it finds
 
@@ -268,7 +318,11 @@ findings. It is the same structure the HTML report consumes.
 ```bash
 codepath dead --confidence certain --fail-on-dead 0
 codepath scan --fail-on-risk high -f text
+codepath dead --since origin/main --fail-on-dead 0   # only what this branch added
 ```
+
+`codepath init` sets the baseline for you, so the gate can go in before the
+backlog is cleared.
 
 ## What it cannot see
 

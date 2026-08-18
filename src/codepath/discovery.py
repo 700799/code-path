@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import providers
 
@@ -42,6 +44,7 @@ class DiscoveryOptions:
     follow_symlinks: bool = False
     max_file_bytes: int = 2_000_000
     max_files: int = 0  # 0 == unlimited
+    vcs_ignore: bool = True  # honour the repository's own ignore rules
 
 
 @dataclass
@@ -49,7 +52,9 @@ class Discovered:
     files: List[Tuple[Path, str]] = field(default_factory=list)  # (path, module name)
     skipped_tests: int = 0
     skipped_large: int = 0
+    skipped_ignored: int = 0  # excluded by the repository's own ignore rules
     truncated: bool = False
+    vcs_ignored: bool = False  # git's ignore rules were available and applied
     roots: List[Path] = field(default_factory=list)
 
 
@@ -106,10 +111,20 @@ def discover(targets: Iterable[str], opts: Optional[DiscoveryOptions] = None) ->
             candidates = _walk(tpath, excl_dirs, opts.follow_symlinks, source_extensions)
         out.roots.append(root)
 
+        # The repository already says what is not its own code. Asking git beats
+        # reimplementing .gitignore, and it covers .git/info/exclude and the
+        # user's global excludes for free.
+        visible = tracked_files(root) if opts.vcs_ignore else None
+        if visible is not None:
+            out.vcs_ignored = True
+
         for path in candidates:
             if path in seen:
                 continue
             if path.suffix not in source_extensions:
+                continue
+            if visible is not None and path not in visible:
+                out.skipped_ignored += 1
                 continue
             try:
                 rel = str(path.relative_to(root))
@@ -145,6 +160,53 @@ def discover(targets: Iterable[str], opts: Optional[DiscoveryOptions] = None) ->
 
     out.files.sort(key=lambda t: str(t[0]))
     return out
+
+
+def _git(root: Path, *args: str, timeout: int = 60) -> Optional[str]:
+    """Run a read-only git command in *root*, or None if git cannot answer."""
+    if shutil.which("git") is None:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def tracked_files(root: Path) -> Optional[Set[Path]]:
+    """Files git considers part of the project, or None if it cannot say.
+
+    ``--cached --others --exclude-standard`` is tracked files plus untracked
+    ones that are *not* ignored — exactly "the project's own code", with
+    ``.gitignore``, ``.git/info/exclude`` and global excludes all applied by
+    git itself rather than by a parser here that would get the corner cases
+    subtly wrong.
+    """
+    out = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    if out is None:
+        return None
+    return {
+        (root / name).resolve()
+        for name in out.split("\0")
+        if name
+    }
+
+
+def changed_since(root: Path, ref: str) -> Optional[List[str]]:
+    """Repo-relative paths that differ from *ref*, or None if git cannot say."""
+    out = _git(root, "diff", "--name-only", f"{ref}...HEAD")
+    if out is None:
+        out = _git(root, "diff", "--name-only", ref)
+    if out is None:
+        return None
+    changed = [line.strip() for line in out.splitlines() if line.strip()]
+    # uncommitted work counts as changed too, or a dirty tree looks clean
+    pending = _git(root, "diff", "--name-only", "HEAD") or ""
+    changed.extend(line.strip() for line in pending.splitlines() if line.strip())
+    return sorted(set(changed))
 
 
 def _walk(root: Path, excl_dirs, follow_symlinks: bool, source_extensions) -> List[Path]:

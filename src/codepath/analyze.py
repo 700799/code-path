@@ -13,8 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from . import providers
-from .discovery import DiscoveryOptions, discover
+from . import providers, sources
+from .discovery import DiscoveryOptions, changed_since, discover
 from .graph import analyze_graph, duplicate_candidates, orphan_modules
 from .model import FileResult, Project
 from .resolve import build_project
@@ -44,6 +44,9 @@ class ScanOptions:
     focus: Optional[str] = None
     depth: Optional[int] = None
     only: Optional[str] = None  # None | "reachable" | "dead" | "effects"
+    keep_checkout: bool = False  # leave a cloned/unpacked source on disk
+    vcs_ignore: bool = True  # let the repository's own ignore rules apply
+    since: Optional[str] = None  # git ref; filters findings, never the parse
 
     def resolved(self) -> ScanOptions:
         max_nodes, guess, tests, import_time = PROFILES.get(
@@ -69,6 +72,8 @@ class Analysis:
     duration_ms: int = 0
     files_scanned: int = 0
     root: str = "."
+    source: Optional[Dict[str, str]] = None  # where the code came from
+    changed_files: Optional[List[str]] = None  # set when --since narrowed the report
 
 
 def _auto_jobs(n_files: int, requested: int) -> int:
@@ -115,17 +120,29 @@ def scan(options: ScanOptions) -> Analysis:
     opts = options.resolved()
     started = time.time()
 
+    # A target may be a path, a repository URL, or an archive. Whatever it is,
+    # it becomes a local directory here and the rest of the pipeline is unaware.
+    resolved = [sources.resolve_target(p, keep=opts.keep_checkout) for p in opts.paths]
+    try:
+        return _scan_resolved(opts, resolved, started)
+    finally:
+        for source in resolved:
+            source.release()
+
+
+def _scan_resolved(opts: ScanOptions, resolved, started: float) -> Analysis:
     found = discover(
-        opts.paths,
+        [str(r.path) for r in resolved],
         DiscoveryOptions(
             include=opts.include,
             exclude=opts.exclude,
             exclude_dirs=opts.exclude_dirs,
             include_tests=opts.include_tests,
             max_files=opts.max_files,
+            vcs_ignore=opts.vcs_ignore,
         ),
     )
-    root = str(found.roots[0]) if found.roots else str(Path(opts.paths[0]).resolve())
+    root = str(found.roots[0]) if found.roots else str(resolved[0].path)
 
     tasks = []
     for path, module_name in found.files:
@@ -149,6 +166,10 @@ def scan(options: ScanOptions) -> Analysis:
         import_time_entries=opts.import_time_entries,
     )
 
+    primary = resolved[0]
+    source_meta = {"kind": primary.kind, "origin": primary.origin}
+    source_meta.update(primary.meta)
+
     analysis = Analysis(
         project=project,
         metrics=metrics,
@@ -157,7 +178,14 @@ def scan(options: ScanOptions) -> Analysis:
         orphan_modules=orphan_modules(project),
         files_scanned=len(tasks),
         root=root,
+        source=source_meta,
     )
+
+    if opts.since:
+        # Deliberately after the full analysis: narrowing the *parse* to changed
+        # files would leave every call into unchanged code unresolved and report
+        # the project as almost entirely dead. This narrows the findings only.
+        analysis.changed_files = changed_since(Path(root), opts.since)
 
     if opts.focus:
         _apply_focus(project, opts.focus, opts.depth)

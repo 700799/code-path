@@ -182,7 +182,9 @@ def build_payload(analysis: Analysis, top: int = 40) -> Dict[str, object]:
                 "focus": analysis.options.focus,
                 "only": analysis.options.only,
                 "paths": list(analysis.options.paths),
+                "since": analysis.options.since,
             },
+            "source": analysis.source,
         },
         "metrics": analysis.metrics,
         "nodes": nodes,
@@ -205,8 +207,40 @@ def build_payload(analysis: Analysis, top: int = 40) -> Dict[str, object]:
             "errors": [{"file": f, "error": m} for f, m in p.errors[:40]],
         },
         "thresholds": {"complex": COMPLEX_THRESHOLD, "long": LONG_FUNCTION_LOC},
+        "changed": analysis.changed_files,
     }
+    if analysis.changed_files is not None:
+        _narrow_to_changed(payload, set(analysis.changed_files))
     return payload
+
+
+def _narrow_to_changed(payload: Dict[str, object], changed: set) -> None:
+    """Keep only findings that touch a changed file.
+
+    The graph itself is left whole — metrics, nodes and edges still describe the
+    entire project, because a dead-code verdict is only trustworthy when every
+    caller was analysed. This narrows what gets *reported*, and the metrics
+    carry both counts so the difference is visible rather than implied.
+    """
+    nodes: List[Dict[str, object]] = payload["nodes"]  # type: ignore[assignment]
+    findings: Dict[str, object] = payload["findings"]  # type: ignore[assignment]
+
+    def touched(idx: int) -> bool:
+        return str(nodes[int(idx)]["file"]) in changed
+
+    for key in ("dead", "hotspots", "stubs", "long"):
+        findings[key] = [i for i in findings[key] if touched(i)]  # type: ignore[index]
+    for key in ("islands", "cycles", "duplicates"):
+        findings[key] = [  # type: ignore[index]
+            group for group in findings[key] if any(touched(i) for i in group)
+        ]
+    findings["risks"] = [  # type: ignore[index]
+        r for r in findings["risks"] if touched(int(r["n"]))  # type: ignore[index]
+    ]
+
+    metrics: Dict[str, object] = payload["metrics"]  # type: ignore[assignment]
+    metrics["dead_reported"] = len(findings["dead"])  # type: ignore[arg-type]
+    metrics["changed_files"] = len(changed)
 
 
 def _version() -> str:
