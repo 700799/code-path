@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Test
+        run: pytest -q
+      - name: Lint
+        run: ruff check src tests
+        if: matrix.python-version == '3.12'
+      - name: Analyze itself
+        run: |
+          codepath src -f text
+          codepath dead src --confidence certain --fail-on-dead 0
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the distribution
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+      - name: Check the wheel ships its assets
+        run: |
+          python -m zipfile -l dist/*.whl | grep -q "codepath/render/assets/report.js"
+          python -m zipfile -l dist/*.whl | grep -q "codepath/render/assets/report.css"
+          python -m zipfile -l dist/*.whl | grep -q "codepath/render/assets/template.html"
+          python -m zipfile -l dist/*.whl | grep -q "codepath/skill/SKILL.md"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
